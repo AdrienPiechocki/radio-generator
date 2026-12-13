@@ -54,19 +54,14 @@ fi
 source "$VENV_DIR/bin/activate"
 
 # ---------- Python dependencies --------------------------------------------
-if [ -f "$SCRIPT_DIR/requirements.txt" ]; then
-    log "Installing / verifying dependencies..."
-    pip install --quiet --upgrade pip
+# Réinstallées seulement si requirements.txt change : pas de réseau requis sinon
+STAMP="$VENV_DIR/.requirements.sha256"
+REQ_HASH=$(sha256sum "$SCRIPT_DIR/requirements.txt" | cut -d' ' -f1)
+if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$REQ_HASH" ]; then
+    log "Installing dependencies..."
     pip install --quiet -r "$SCRIPT_DIR/requirements.txt"
+    echo "$REQ_HASH" > "$STAMP"
     ok "Dependencies OK"
-else
-    warn "requirements.txt not found, skipping installation."
-fi
-
-# ---------- Ollama check ---------------------------------------------------
-if ! command -v ollama &>/dev/null; then
-    warn "Ollama is not installed or not in PATH."
-    warn "Install it from https://ollama.com, then run: ollama pull gemma3n"
 fi
 
 # ---------- Launch ---------------------------------------------------------

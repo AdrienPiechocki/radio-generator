@@ -5,8 +5,8 @@ import re
 import ollama
 import os
 import json
-import random
 import logging
+import requests
 from typing import Optional
 from weather import OpenMeteoClient, WeatherResult
 import feedparser
@@ -33,14 +33,21 @@ log = logging.getLogger(__name__)
 # ---------------------------
 # ⚙️ Config
 # ---------------------------
-MODEL = "gemma3n"
+MODEL = os.getenv("RADIO_MODEL", "gemma3n")
+# Durée pendant laquelle Ollama garde le modèle en mémoire après un appel.
+# "0" = déchargement immédiat (génération à la demande). Ex : "5m" pour enchaîner.
+KEEP_ALIVE = os.getenv("RADIO_KEEP_ALIVE", "0")
+# Fenêtre de contexte : doit contenir les dépêches ET la réponse
+NUM_CTX = 8192
+MAX_SUMMARY_CHARS = 1500
+HTTP_TIMEOUT = 15
 MAX_RETRIES = 3
 VOICE = "fr-FR-HenriNeural"
 
 # Seuil en km/h à partir duquel le vent est mentionné
 WIND_THRESHOLD_KMH = 50
-# Garder les 30 derniers articles pour couvrir environ 3 jours de news
-HISTORY_SIZE = 30 
+# Nombre de jours de titres conservés
+HISTORY_DAYS = 3
 SIMILARITY_THRESHOLD = 0.6
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".news_history.json")
 
@@ -72,11 +79,10 @@ def load_history() -> tuple[list[str], list[str]]:
     except (FileNotFoundError, json.JSONDecodeError):
         return [], []
 
-def save_history(history: list[str]) -> None:
-    """Persist the last HISTORY_SIZE topics to disk, avoiding duplicates."""
+def save_history(titles: list[str]) -> None:
+    """Ajoute les titres diffusés et oublie ceux de plus de HISTORY_DAYS jours."""
     today = datetime.now().strftime("%Y-%m-%d")
-    
-    # 1. Charger l'existant
+    oldest = (datetime.now() - timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d")
     try:
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             existing = json.load(f)
@@ -85,37 +91,18 @@ def save_history(history: list[str]) -> None:
     except (FileNotFoundError, json.JSONDecodeError):
         existing = []
 
-    # 2. Normaliser l'existant (gestion des anciens formats str -> dict)
-    # Et extraire un set des titres déjà présents pour une recherche rapide
-    normalized = []
-    existing_titles_set = set()
-    
-    for entry in existing:
-        if isinstance(entry, str):
-            title = entry
-            entry_dict = {"title": title, "date": "1970-01-01"}
-        else:
-            title = entry.get("title", "")
-            entry_dict = entry
-            
-        normalized.append(entry_dict)
-        existing_titles_set.add(title)
+    # Les anciens formats (simples chaînes) sont abandonnés au bout du délai
+    entries = [e for e in existing if isinstance(e, dict) and e.get("date", "") >= oldest]
+    known = {e.get("title") for e in entries}
+    for title in titles:
+        if title not in known:
+            entries.append({"title": title, "date": today})
+            known.add(title)
 
-    # 3. Ajouter UNIQUEMENT les nouveaux titres qui ne sont pas dans le set
-    added_count = 0
-    for title in history:
-        if title not in existing_titles_set:
-            normalized.append({"title": title, "date": today})
-            existing_titles_set.add(title) # Évite les doublons au sein du même batch
-            added_count += 1
-
-    if added_count > 0:
-        log.info(f"Historique : {added_count} nouveaux titres ajoutés.")
-        # 4. Sauvegarder les derniers HISTORY_SIZE
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(normalized[-HISTORY_SIZE:], f, ensure_ascii=False, indent=2)
-    else:
-        log.info("Historique : aucun nouveau titre à sauvegarder.")
+    tmp_path = HISTORY_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(entries, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, HISTORY_FILE)
 
 # ---------------------------
 # FETCH RSS
@@ -124,20 +111,26 @@ def clean_html(text):
     """Supprime les balises HTML pour un texte propre"""
     return re.sub('<.*?>', '', text)
 
-import json
+def normalize_title(title: str) -> str:
+    return re.sub(r'\s+', ' ', title.strip().lower())
 
 def is_similar(a: str, b: str) -> bool:
     """Calcule le ratio de similarité entre deux chaînes."""
     return SequenceMatcher(None, a.lower(), b.lower()).ratio() > SIMILARITY_THRESHOLD
 
-def select_top_news(articles: list[dict], top_k: int = 6, history: Optional[list[str]] = None):
+def select_top_news(articles: list[dict], top_k: int = 6, history: Optional[list[str]] = None,
+                    today_titles: Optional[list[str]] = None):
     history = history or []
+    # Aujourd'hui : on n'écarte que les titres identiques, pour laisser passer les suites d'une actualité
+    already_aired = {normalize_title(t) for t in today_titles or []}
 
     # 1. Filtrage similarité contre l'historique
     filtered_articles = []
     for art in articles:
-        is_duplicate = False
         title_to_check = art['title']
+        is_duplicate = normalize_title(title_to_check) in already_aired
+        if is_duplicate:
+            log.info(f"Filtre déjà diffusé aujourd'hui : {title_to_check}")
 
         for past_title in history:
             if is_similar(title_to_check, past_title):
@@ -187,7 +180,13 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
     all_articles = []
 
     for url in rss_urls:
-        feed = feedparser.parse(url)
+        try:
+            response = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": "radio-generator/1.0"})
+            response.raise_for_status()
+        except requests.RequestException as e:
+            log.warning(f"Flux inaccessible : {url} ({e})")
+            continue
+        feed = feedparser.parse(response.content)
 
         if not feed.entries:
             log.warning(f"Flux vide ou invalide : {url}")
@@ -203,7 +202,7 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
             else:
                 summary = entry.get("summary", "") or entry.get("description", "")
 
-            summary = clean_html(summary)
+            summary = clean_html(summary)[:MAX_SUMMARY_CHARS]
 
             # Récupérer la date de publication
             published = entry.get("published_parsed") or entry.get("updated_parsed")
@@ -227,7 +226,7 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
     seen_titles = set()
     unique_articles = []
     for art in all_articles:
-        title_key = re.sub(r'\s+', ' ', art['title'].strip().lower())
+        title_key = normalize_title(art['title'])
         if title_key not in seen_titles:
             seen_titles.add(title_key)
             unique_articles.append(art)
@@ -237,16 +236,20 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
     all_articles.sort(key=lambda a: a["published"], reverse=True)
     log.info(f"Article le plus récent : {all_articles[0]['published']} — {all_articles[0]['title']}")
 
-    history, _ = load_history()
-    top_articles = select_top_news(all_articles, top_k=target_news_number, history=history)
+    history, today_titles = load_history()
+    top_articles = select_top_news(all_articles, top_k=target_news_number,
+                                   history=history, today_titles=today_titles)
 
     return top_articles
 
 # ---------------------------
 # 🔧 LLM utilities
 # ---------------------------
-def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_tokens: int = 1024) -> Optional[str]:
-    """Call Ollama with retry logic and truncation detection."""
+class GenerationError(Exception):
+    """La génération a échoué : aucun fichier ne doit être produit."""
+
+def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_tokens: int = 1024) -> str:
+    """Call Ollama with retry logic. Raises GenerationError if every attempt fails."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             response = ollama.chat(
@@ -258,7 +261,9 @@ def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_toke
                     "top_p": 0.95,
                     "repeat_penalty": 1.2,
                     "num_predict": max_tokens,
-                }
+                    "num_ctx": NUM_CTX,
+                },
+                keep_alive=KEEP_ALIVE,
             )
             content = response["message"]["content"].strip()
             if not content:
@@ -267,8 +272,7 @@ def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_toke
         except Exception as e:
             log.warning(f"Attempt {attempt}/{MAX_RETRIES} failed: {e}")
 
-    log.error("All attempts failed.")
-    return None
+    raise GenerationError("Aucune réponse du modèle après plusieurs tentatives")
 
 def clean_text(text: str) -> str:
     # Supprimer les méta-introductions du LLM
@@ -281,7 +285,7 @@ def clean_text(text: str) -> str:
         text = re.sub(pattern, '', text, flags=re.IGNORECASE | re.DOTALL)
 
     text = re.sub(r'#+\s*', '', text)                              # ## titres
-    text = re.sub(r'(?m)^\s*\d+[\).\s]+', '', text)               # 1. 2. 3.
+    text = re.sub(r'(?m)^\s*\d{1,2}[\).]\s+', '', text)            # 1. 2. 3.
     text = re.sub(r'\*{1,2}(.*?)\*{1,2}', r'\1', text)            # **gras**
     text = re.sub(r'\[.*?\]', '', text)                            # [crochets]
     text = re.sub(r'\(.*?\)', '', text)                            # (parenthèses)
@@ -296,11 +300,7 @@ def clean_text(text: str) -> str:
 def anounce_podcast(topic):
     system_prompt = "Tu es un animateur radio dynamique. \n Tu DOIS répondre aux prompts en une seule phrase simple et assez courte. \nFais comme si tu étais en direct à la radio. \n Pas d'emoji dans ta réponse ; tout doit être lisible par synthèse vocale."
     prompt = f"Tu dois annoncer le prochain podcast dont le sujet est : \"{topic}\""
-    content = call_llm(prompt, system_prompt)
-    if not content:
-        log.warning("LLM returned nothing...")
-        return 
-    return content
+    return call_llm(prompt, system_prompt)
 
 def weather_code_to_text(code):
     mapping = {
@@ -312,12 +312,26 @@ def weather_code_to_text(code):
         48: "brouillard givrant",
         51: "bruine légère",
         53: "bruine",
+        55: "bruine dense",
+        56: "bruine verglaçante",
+        57: "bruine verglaçante",
         61: "pluie légère",
         63: "pluie modérée",
         65: "pluie forte",
+        66: "pluie verglaçante",
+        67: "pluie verglaçante",
         71: "neige légère",
+        73: "neige",
+        75: "fortes chutes de neige",
+        77: "neige en grains",
         80: "averses",
-        95: "orage"
+        81: "averses",
+        82: "fortes averses",
+        85: "averses de neige",
+        86: "fortes averses de neige",
+        95: "orage",
+        96: "orage avec grêle",
+        99: "orage avec forte grêle"
     }
     return mapping.get(code, "conditions variables")
 
@@ -380,10 +394,39 @@ def anounce_weather_tomorrow(weather: WeatherResult):
     return call_llm(prompt, system_prompt, temperature=0.2)
 
 
+def anounce_weather_week(weather: WeatherResult):
+    system_prompt = (
+        "Tu es un présentateur météo radio.\n"
+        "Tu fais un bulletin fluide et naturel des prochains jours.\n"
+        "N'INVENTE RIEN.\n"
+        "Synthétise les jours qui se ressemblent.\n"
+        "Pas d'emoji."
+    )
+
+    days = []
+    for day in weather.forecast[1:6]:
+        wind = ""
+        if day.wind_speed_max >= WIND_THRESHOLD_KMH:
+            wind = f", vent fort jusqu'à {round(day.wind_speed_max)} km/h"
+        jour = format_date(day.date, format='EEEE d MMMM', locale='fr_FR')
+        days.append(
+            f"{jour} : min {round(day.temp_min)}°C, max {round(day.temp_max)}°C, "
+            f"{weather_code_to_text(day.weathercode)}, {day.precipitation_sum} mm de pluie{wind}."
+        )
+
+    prompt = (
+        f"Nous sommes le {date}. Il est {hour}\n"
+        f"Météo à {weather.city} pour les prochains jours :\n" + "\n".join(days)
+    )
+
+    return call_llm(prompt, system_prompt, temperature=0.2)
+
+
 def announce_weather_national(data):
     system_prompt = (
         f"Tu es un présentateur météo radio. Nous sommes le {date}, il est {hour}.\n"
         "N'invente rien et base toi uniquement sur ce qui t'es donné en prompt.\n"
+        "Ne mentionne ni site web, ni application, ni réseaux sociaux.\n"
         "Synthétise les données pour ne pas trop te répéter."
     )
     
@@ -392,7 +435,11 @@ def announce_weather_national(data):
         dt = datetime.strptime(d['date'], "%Y-%m-%d")
         # Format : "Vendredi 24 avril"
         jour_nom = format_date(dt, format='EEEE d MMMM', locale='fr_FR').capitalize()
-        reg_details = ", ".join([f"{r}: {v['t_max']}°C ({weather_code_to_text(v['weathercode'])}, {v['pluie']}mm de pluie{f", vent fort {v['vent']} km/h" if v["vent"] >= WIND_THRESHOLD_KMH else ""})" for r, v in d['regions'].items()])
+        details = []
+        for region, v in d['regions'].items():
+            wind = f", vent fort {v['vent']} km/h" if v["vent"] >= WIND_THRESHOLD_KMH else ""
+            details.append(f"{region}: {v['t_max']}°C ({weather_code_to_text(v['weathercode'])}, {v['pluie']}mm de pluie{wind})")
+        reg_details = ", ".join(details)
         context += f"{jour_nom} : {reg_details}\n\n"
     
     prompt = f"DONNÉES MÉTÉO :\n{context}\n\nRédige le bulletin radio :"
@@ -429,7 +476,8 @@ def extract_source_name(url: str) -> str:
 
     return "source inconnue"
 
-def anounce_news(rss_url: str, target_news_number: int):
+def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]:
+    """Retourne le texte du flash et les titres traités."""
     system_prompt = (
         "Tu es un présentateur de journal radio expérimenté sur une grande antenne nationale.\n"
         "Ton objectif est de transformer des dépêches brutes en un flash info fluide, vivant et structuré.\n"
@@ -440,6 +488,7 @@ def anounce_news(rss_url: str, target_news_number: int):
         "- Entre chaque article d'une même thématique, utilise des connecteurs logiques (ex: 'Toujours à l'international...', 'Dans un autre registre...', 'Par ailleurs...', 'On enchaîne avec...').\n"
         "\n"
         "RÈGLES ABSOLUES :\n"
+        "- N'annonce QUE les thématiques pour lesquelles tu as une dépêche. Ne dis JAMAIS qu'il n'y a pas d'information dans une rubrique.\n"
         "- N'INVENTE RIEN. Chaque fait, chiffre, nom propre doit provenir EXACTEMENT du texte fourni.\n"
         "- COPIE les noms propres tels quels depuis les dépêches. N'en déduis ou n'en corriges AUCUN.\n"
         "- INTERDIT : compléter ou corriger un nom propre depuis ta mémoire. Si le texte dit 'pape Léon XIV', tu écris 'pape Léon XIV', jamais 'pape François'.\n"
@@ -462,12 +511,7 @@ def anounce_news(rss_url: str, target_news_number: int):
     selected_articles = fetch_and_rank_news(urls, int(target_news_number))
 
     if not selected_articles:
-        log.warning("Aucune nouvelle information après filtrage.")
-        return None
-
-    # Mise à jour de l'historique avec les titres sélectionnés
-    new_titles = [a['title'] for a in selected_articles]
-    save_history(new_titles)
+        raise GenerationError("Aucune nouvelle information après filtrage")
 
     # Construire le contexte avec la source pour chaque article
     sources_uniques = sorted(list({a.get("source_name") for a in selected_articles}))
@@ -492,12 +536,8 @@ def anounce_news(rss_url: str, target_news_number: int):
     )
 
     content = call_llm(prompt, system_prompt, temperature=0.0, max_tokens=4096)
-    
-    if not content:
-        log.warning("LLM returned nothing...")
-        return None
+    return content, [a['title'] for a in selected_articles]
 
-    return content
 # ---------------------------
 # 🔊 Generate TTS
 # ---------------------------
@@ -524,96 +564,80 @@ async def generate_audio_and_subs(text, voice, audio_path, srt_path):
         else:
             f.write(subtitles)
 
+def produce_audio(content: str, name: str) -> None:
+    """Écrit <name>.wav et <name>.vtt, sans jamais laisser de fichier partiel."""
+    text = clean_text(content)
+    if not text:
+        raise GenerationError("Texte vide après nettoyage")
+
+    audio_path, srt_path = f"./{name}.wav", f"./{name}.vtt"
+    tmp_audio, tmp_srt = f"./{name}.tmp.wav", f"./{name}.tmp.vtt"
+    try:
+        asyncio.run(generate_audio_and_subs(text, VOICE, tmp_audio, tmp_srt))
+        # Les sous-titres d'abord : la présence du .wav signale que tout est prêt
+        os.replace(tmp_srt, srt_path)
+        os.replace(tmp_audio, audio_path)
+    finally:
+        for path in (tmp_audio, tmp_srt):
+            if os.path.exists(path):
+                os.remove(path)
+
 # ---------------------------
 # 🚀 Entry point
 # ---------------------------
-if __name__ == "__main__":
-    arg_1 = sys.argv[1]
+# commande -> nombre d'arguments attendus
+COMMANDS = {
+    "podcast": 1, "news": 2,
+    "meteo": 0, "meteo_demain": 0, "meteo_semaine": 0,
+    "meteo_ville": 1, "meteo_ville_demain": 1, "meteo_ville_semaine": 1,
+}
 
-    match arg_1:
+def run(command: str, args: list[str]) -> None:
+    match command:
         case "podcast":
-            arg_2 = sys.argv[2]
-            content = clean_text(anounce_podcast(arg_2))
-            audio_path = "./announce.wav"
-            srt_path = "./announce.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("Annonce de podcast générée avec succès.")
+            produce_audio(anounce_podcast(args[0]), "announce")
 
         case "news":
-            rss_url = sys.argv[2]
-            target_news_number = sys.argv[3]
-            
-            content = clean_text(anounce_news(rss_url, target_news_number))
-            audio_path = "./news.wav"
-            srt_path = "./news.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("Flash Info généré avec succès.")
+            content, titles = anounce_news(args[0], int(args[1]))
+            produce_audio(content, "news")
+            # Seulement maintenant : un échec ne doit pas faire perdre ces actualités
+            save_history(titles)
 
         case "meteo":
-            client = OpenMeteoClient()
-            log.info("Analyse de la tendance d'aujourd'hui sur toute la France...")
-            data = client.get_national_today_forecast()
-            
-            content = clean_text(announce_weather_national([data]))
-            audio_path = "./weather.wav"
-            srt_path = "./weather.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("Bulletin national généré avec succès.")
+            data = OpenMeteoClient().get_national_today_forecast()
+            produce_audio(announce_weather_national([data]), "weather")
 
         case "meteo_demain":
-            client = OpenMeteoClient()
-            log.info("Analyse de la tendance de demain sur toute la France...")
-            data = client.get_national_tomorrow_forecast()
-            
-            content = clean_text(announce_weather_national([data]))
-            audio_path = "./weather.wav"
-            srt_path = "./weather.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("Bulletin national généré avec succès.")
+            data = OpenMeteoClient().get_national_tomorrow_forecast()
+            produce_audio(announce_weather_national([data]), "weather")
 
         case "meteo_semaine":
-            client = OpenMeteoClient()
-            log.info("Analyse de la tendance de la semaine sur toute la France...")
-            data = client.get_national_weekly_forecast()
-            
-            content = clean_text(announce_weather_national(data))
-            audio_path = "./weather.wav"
-            srt_path = "./weather.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("Bulletin national généré avec succès.")
+            data = OpenMeteoClient().get_national_weekly_forecast()
+            produce_audio(announce_weather_national(data), "weather")
 
         case "meteo_ville":
-            arg_2 = sys.argv[2]
-            client = OpenMeteoClient()
-            weathers = client.get_weather_by_city(arg_2)
+            weather = OpenMeteoClient().get_weather_by_city(args[0])
+            produce_audio(anounce_weather(weather), "weather")
 
-            content = clean_text(anounce_weather(weathers))
-            audio_path = "./weather.wav"
-            srt_path = "./weather.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("DONE :)")
-        
         case "meteo_ville_demain":
-            arg_2 = sys.argv[2]
-            client = OpenMeteoClient()
-            weathers = client.get_weather_by_city(arg_2)
-
-            content = clean_text(anounce_weather_tomorrow(weathers))
-            audio_path = "./weather.wav"
-            srt_path = "./weather.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info("DONE :)")
+            weather = OpenMeteoClient().get_weather_by_city(args[0])
+            produce_audio(anounce_weather_tomorrow(weather), "weather")
 
         case "meteo_ville_semaine":
-            arg_2 = sys.argv[2]
-            client = OpenMeteoClient()
-            weathers = client.get_weather_by_city(arg_2)
+            weather = OpenMeteoClient().get_weather_by_city(args[0])
+            produce_audio(anounce_weather_week(weather), "weather")
 
-            content = clean_text(announce_weather_week(weathers))
-            audio_path = "./weather.wav"
-            srt_path = "./weather.vtt"
-            asyncio.run(generate_audio_and_subs(content, VOICE, audio_path, srt_path))
-            log.info(f"DONE :)")  
-        case _:
-            pass
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] not in COMMANDS or len(argv) - 1 < COMMANDS[argv[0]]:
+        log.error(f"Usage : main.py <{'|'.join(COMMANDS)}> [arguments]")
+        return 2
+    try:
+        run(argv[0], argv[1:])
+    except Exception:
+        log.exception(f"Échec de la génération « {argv[0]} »")
+        return 1
+    log.info(f"Génération « {argv[0]} » terminée.")
+    return 0
 
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
