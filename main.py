@@ -51,6 +51,10 @@ VOICE = "en-US-BrianMultilingualNeural"
 TTS_MAX_BYTES = 3500
 # L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
 TTS_BYTES_PER_SECOND = 48_000 // 8
+# Silence ajouté entre deux sujets du flash, en secondes
+TOPIC_PAUSE_SECONDS = 1.0
+# Une trame MP3 muette au format d'edge-tts (24 kHz, 48 kbit/s, mono) : 144 octets pour 24 ms
+SILENT_FRAME = b"\xff\xf3\x64\xc4" + bytes(140)
 
 # Seuil en km/h à partir duquel le vent est mentionné
 WIND_THRESHOLD_KMH = 50
@@ -533,8 +537,8 @@ def extract_source_name(url: str) -> str:
 
     return "source inconnue"
 
-def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]:
-    """Retourne le texte du flash et les titres traités."""
+def anounce_news(rss_url: str, target_news_number: int) -> tuple[list[str], list[str]]:
+    """Retourne le texte du flash, un bloc par sujet, et les titres traités."""
     system_prompt = (
         "Tu es un présentateur de journal radio. On te donne UNE dépêche : tu la racontes en 3 à 5 phrases.\n"
         "N'INVENTE RIEN et n'ajoute aucun commentaire : chaque fait, chiffre et nom propre doit venir du texte fourni, "
@@ -575,7 +579,7 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]
         content.append(f"{announced.rstrip('.')} : {passage}" if announced else passage)
     content.append(f"Ces informations nous ont été présentées par {sources_str}.")
 
-    return "\n\n".join(content), [a['title'] for a in selected_articles]
+    return content, [a['title'] for a in selected_articles]
 
 # ---------------------------
 # 🔊 Generate TTS
@@ -591,25 +595,29 @@ def split_for_tts(text: str) -> list[str]:
             chunks[-1] = joined
     return chunks
 
-async def generate_audio_and_subs(text, voice, audio_path, srt_path):
+async def generate_audio_and_subs(blocks, voice, audio_path, srt_path):
     submaker = edge_tts.SubMaker()
     written = 0
-    # Sans trait d'union, la voix dit « cybratak » pour « cyberattaque »
-    text = re.sub(r"(?i)\b(cyber)(?=\w)", r"\1-", text)
-    # Et « Grand et » pour « Grand Est », pris pour le verbe
-    text = re.sub(r"\bGrand([ -])Est\b", r"Grand\1Este", text)
+    pause = SILENT_FRAME * round(TOPIC_PAUSE_SECONDS * TTS_BYTES_PER_SECOND / len(SILENT_FRAME))
 
     with open(audio_path, "wb") as f:
-        for chunk_text in split_for_tts(text):
-            # Les sous-titres de ce bloc commencent là où finit l'audio déjà écrit (unité : 100 ns)
-            start = written * 10_000_000 // TTS_BYTES_PER_SECOND
-            async for chunk in edge_tts.Communicate(chunk_text, voice).stream():
-                if chunk["type"] == "audio":
-                    f.write(chunk["data"])
-                    written += len(chunk["data"])
-                # MODIFICATION ICI : On accepte les phrases si les mots sont absents
-                elif chunk["type"] in ["WordBoundary", "SentenceBoundary"]:
-                    submaker.feed({**chunk, "offset": chunk["offset"] + start})
+        for index, text in enumerate(blocks):
+            if index:
+                written += f.write(pause)
+            # Sans trait d'union, la voix dit « cybratak » pour « cyberattaque »
+            text = re.sub(r"(?i)\b(cyber)(?=\w)", r"\1-", text)
+            # Et « Grand et » pour « Grand Est », pris pour le verbe
+            text = re.sub(r"\bGrand([ -])Est\b", r"Grand\1Este", text)
+
+            for chunk_text in split_for_tts(text):
+                # Les sous-titres de ce bloc commencent là où finit l'audio déjà écrit (unité : 100 ns)
+                start = written * 10_000_000 // TTS_BYTES_PER_SECOND
+                async for chunk in edge_tts.Communicate(chunk_text, voice).stream():
+                    if chunk["type"] == "audio":
+                        written += f.write(chunk["data"])
+                    # MODIFICATION ICI : On accepte les phrases si les mots sont absents
+                    elif chunk["type"] in ["WordBoundary", "SentenceBoundary"]:
+                        submaker.feed({**chunk, "offset": chunk["offset"] + start})
 
     # On vérifie si on a récupéré quelque chose
     # Les sous-titres retrouvent l'orthographe d'origine
@@ -624,16 +632,19 @@ async def generate_audio_and_subs(text, voice, audio_path, srt_path):
         else:
             f.write(subtitles)
 
-def produce_audio(content: str, name: str) -> None:
-    """Écrit <name>.wav et <name>.vtt, sans jamais laisser de fichier partiel."""
-    text = clean_text(content)
-    if not text:
+def produce_audio(content: str | list[str], name: str) -> None:
+    """Écrit <name>.wav et <name>.vtt, sans jamais laisser de fichier partiel.
+
+    Une liste donne un bloc par sujet, séparés par une pause."""
+    blocks = [content] if isinstance(content, str) else content
+    blocks = [text for text in map(clean_text, blocks) if text]
+    if not blocks:
         raise GenerationError("Texte vide après nettoyage")
 
     audio_path, srt_path = f"./{name}.wav", f"./{name}.vtt"
     tmp_audio, tmp_srt = f"./{name}.tmp.wav", f"./{name}.tmp.vtt"
     try:
-        asyncio.run(generate_audio_and_subs(text, VOICE, tmp_audio, tmp_srt))
+        asyncio.run(generate_audio_and_subs(blocks, VOICE, tmp_audio, tmp_srt))
         # Les sous-titres d'abord : la présence du .wav signale que tout est prêt
         os.replace(tmp_srt, srt_path)
         os.replace(tmp_audio, audio_path)
