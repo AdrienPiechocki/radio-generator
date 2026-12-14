@@ -13,6 +13,7 @@ import feedparser
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from collections import Counter
+from urllib.parse import urlparse
 from babel.dates import format_date
 
 now = datetime.now()
@@ -541,7 +542,9 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]
         raise GenerationError("Aucune nouvelle information après filtrage")
 
     def transition_of(art):
-        return next((t for key, t in TRANSITIONS.items() if key in art["source"]), None)
+        # Le chemin seul : sinon tout lemonde.fr passerait pour de l'international
+        path = urlparse(art["source"]).path
+        return next((t for key, t in TRANSITIONS.items() if key in path), None)
 
     # Les flux généralistes d'abord, comme titres du jour, puis les rubriques dans l'ordre de la configuration
     selected_articles.sort(key=lambda a: (transition_of(a) is not None, urls.index(a["source"])))
