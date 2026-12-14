@@ -45,7 +45,8 @@ NUM_CTX = 16384
 MAX_SUMMARY_CHARS = 1500
 HTTP_TIMEOUT = 15
 MAX_RETRIES = 3
-VOICE = "fr-FR-HenriNeural"
+# Voix anglophone multilingue : elle parle français et dit les anglicismes et les sigles nativement
+VOICE = "en-US-BrianMultilingualNeural"
 # edge-tts coupe les textes de plus de 4096 octets, même en pleine phrase : on découpe avant lui
 TTS_MAX_BYTES = 3500
 # L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
@@ -591,6 +592,8 @@ def split_for_tts(text: str) -> list[str]:
 async def generate_audio_and_subs(text, voice, audio_path, srt_path):
     submaker = edge_tts.SubMaker()
     written = 0
+    # Sans trait d'union, la voix dit « cybratak » pour « cyberattaque »
+    text = re.sub(r"(?i)\b(cyber)(?=\w)", r"\1-", text)
 
     with open(audio_path, "wb") as f:
         for chunk_text in split_for_tts(text):
@@ -605,7 +608,8 @@ async def generate_audio_and_subs(text, voice, audio_path, srt_path):
                     submaker.feed({**chunk, "offset": chunk["offset"] + start})
 
     # On vérifie si on a récupéré quelque chose
-    subtitles = submaker.get_srt()
+    # Les sous-titres retrouvent l'orthographe d'origine
+    subtitles = re.sub(r"(?i)\b(cyber)-(?=\w)", r"\1", submaker.get_srt())
 
     with open(srt_path, "w", encoding="utf-8") as f:
         if srt_path.endswith(".vtt"):
