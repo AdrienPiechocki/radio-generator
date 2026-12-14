@@ -596,6 +596,8 @@ async def generate_audio_and_subs(text, voice, audio_path, srt_path):
     written = 0
     # Sans trait d'union, la voix dit « cybratak » pour « cyberattaque »
     text = re.sub(r"(?i)\b(cyber)(?=\w)", r"\1-", text)
+    # Et « Grand et » pour « Grand Est », pris pour le verbe
+    text = re.sub(r"\bGrand([ -])Est\b", r"Grand\1Este", text)
 
     with open(audio_path, "wb") as f:
         for chunk_text in split_for_tts(text):
@@ -612,6 +614,7 @@ async def generate_audio_and_subs(text, voice, audio_path, srt_path):
     # On vérifie si on a récupéré quelque chose
     # Les sous-titres retrouvent l'orthographe d'origine
     subtitles = re.sub(r"(?i)\b(cyber)-(?=\w)", r"\1", submaker.get_srt())
+    subtitles = re.sub(r"\bGrand([ -])Este\b", r"Grand\1Est", subtitles)
 
     with open(srt_path, "w", encoding="utf-8") as f:
         if srt_path.endswith(".vtt"):
