@@ -187,29 +187,13 @@ class OpenMeteoClient:
                 regions[region] = {
                     "t_max": round(d["temperature_2m_max"][day_idx]),
                     "t_min": round(d["temperature_2m_min"][day_idx]),
-                    "pluie": round(d["precipitation_sum"][day_idx]),
+                    "pluie": round(d["precipitation_sum"][day_idx], 1),
                     "vent": round(d["wind_speed_10m_max"][day_idx]),
                     "weathercode": d["weathercode"][day_idx],
                 }
             results.append({"date": date, "regions": regions})
 
         return results
-
-    def get_national_today_forecast(self) -> Dict:
-        weekly = self.get_national_weekly_forecast()
-
-        if not weekly:
-            raise ValueError("Aucune donnée disponible")
-
-        return weekly[0]
-
-    def get_national_tomorrow_forecast(self) -> Dict:
-        weekly = self.get_national_weekly_forecast()
-
-        if len(weekly) < 2:
-            raise ValueError("Pas assez de données pour demain")
-
-        return weekly[1]
 
 # =========================
 # TEST

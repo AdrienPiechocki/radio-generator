@@ -12,6 +12,7 @@ from weather import OpenMeteoClient, WeatherResult
 import feedparser
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
+from collections import Counter
 from babel.dates import format_date
 
 now = datetime.now()
@@ -38,7 +39,7 @@ MODEL = os.getenv("RADIO_MODEL", "gemma3n")
 # "0" = déchargement immédiat (génération à la demande). Ex : "5m" pour enchaîner.
 KEEP_ALIVE = os.getenv("RADIO_KEEP_ALIVE", "0")
 # Fenêtre de contexte : doit contenir les dépêches ET la réponse
-NUM_CTX = 8192
+NUM_CTX = 16384
 MAX_SUMMARY_CHARS = 1500
 HTTP_TIMEOUT = 15
 MAX_RETRIES = 3
@@ -48,6 +49,23 @@ VOICE = "fr-FR-HenriNeural"
 WIND_THRESHOLD_KMH = 50
 # Nombre de jours de titres conservés
 HISTORY_DAYS = 3
+# Formats qui ne sont pas des dépêches : lus tels quels, ils trompent le modèle
+SKIPPED_PREFIXES = ("podcast", "vrai ou faux", "infographie", "quiz", "les informés")
+# Phrase dite en entrant dans une rubrique, reconnue à un morceau de l'URL du flux
+TRANSITIONS = {
+    "monde": "À l'international.",
+    "europe": "En Europe.",
+    "france.rss": "En France.",
+    "/france/": "En France.",
+    "politique": "Côté politique.",
+    "economie": "Passons à l'économie.",
+    "societe": "Côté société.",
+    "culture": "La culture.",
+    "sports": "Les sports.",
+    "sciences": "Du côté des sciences.",
+    "sante": "La santé.",
+    "environnement": "L'environnement.",
+}
 SIMILARITY_THRESHOLD = 0.6
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".news_history.json")
 
@@ -152,28 +170,19 @@ def select_top_news(articles: list[dict], top_k: int = 6, history: Optional[list
         log.warning("Tous les articles filtrés, on repart des originaux.")
         filtered_articles = articles[:]
 
-    # 2. Sélection équilibrée par source
-    sources = list({a["source_name"] for a in filtered_articles})
-    per_source: dict[str, list[dict]] = {s: [] for s in sources}
+    # 2. Sélection équilibrée entre les flux : un article de chacun à tour de rôle,
+    #    pour que chaque rubrique soit représentée
+    per_feed: dict[str, list[dict]] = {}
     for art in filtered_articles:
-        per_source[art["source_name"]].append(art)
+        per_feed.setdefault(art["source"], []).append(art)
 
     selected = []
-    # Round-robin entre les sources pour garantir la diversité
-    min_per_source = max(1, top_k // len(sources))
-    for s in sources:
-        selected.extend(per_source[s][:min_per_source])
-
-    # Compléter jusqu'à top_k avec les articles restants
-    selected_ids = {id(a) for a in selected}
-    for art in filtered_articles:
+    for rank in range(max(map(len, per_feed.values()))):
+        selected.extend(feed[rank] for feed in per_feed.values() if rank < len(feed))
         if len(selected) >= top_k:
             break
-        if id(art) not in selected_ids:
-            selected.append(art)
-            selected_ids.add(id(art))
 
-    log.info(f"Articles sélectionnés : {len(selected)}")
+    log.info(f"Articles sélectionnés : {min(len(selected), top_k)}")
     return selected[:top_k]
 
 def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articles: int = 20):
@@ -196,6 +205,8 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
 
         for entry in feed.entries[:max_articles]:
             title = entry.get("title", "")
+            if title.lower().startswith(SKIPPED_PREFIXES):
+                continue
 
             if "content" in entry:
                 summary = entry.content[0].value
@@ -248,7 +259,8 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
 class GenerationError(Exception):
     """La génération a échoué : aucun fichier ne doit être produit."""
 
-def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_tokens: int = 1024) -> str:
+def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_tokens: int = 1024,
+             keep_alive: str = KEEP_ALIVE) -> str:
     """Call Ollama with retry logic. Raises GenerationError if every attempt fails."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -263,7 +275,7 @@ def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_toke
                     "num_predict": max_tokens,
                     "num_ctx": NUM_CTX,
                 },
-                keep_alive=KEEP_ALIVE,
+                keep_alive=keep_alive,
             )
             content = response["message"]["content"].strip()
             if not content:
@@ -296,11 +308,6 @@ def clean_text(text: str) -> str:
 # ---------------------------
 # 🧠 Main pipeline
 # ---------------------------
-
-def anounce_podcast(topic):
-    system_prompt = "Tu es un animateur radio dynamique. \n Tu DOIS répondre aux prompts en une seule phrase simple et assez courte. \nFais comme si tu étais en direct à la radio. \n Pas d'emoji dans ta réponse ; tout doit être lisible par synthèse vocale."
-    prompt = f"Tu dois annoncer le prochain podcast dont le sujet est : \"{topic}\""
-    return call_llm(prompt, system_prompt)
 
 def weather_code_to_text(code):
     mapping = {
@@ -422,28 +429,69 @@ def anounce_weather_week(weather: WeatherResult):
     return call_llm(prompt, system_prompt, temperature=0.2)
 
 
-def announce_weather_national(data):
+def format_day(day: dict) -> str:
+    return format_date(datetime.strptime(day["date"], "%Y-%m-%d"), format='EEEE d MMMM', locale='fr_FR').capitalize()
+
+def temperature_ranges(values: list[dict]) -> str:
+    def span(key):
+        low, high = min(v[key] for v in values), max(v[key] for v in values)
+        return f"{low}°C" if low == high else f"{low} à {high}°C"
+    return f"minimales {span('t_min')}, maximales {span('t_max')}"
+
+def format_regions(day: dict) -> str:
+    """Les régions qui partagent le même ciel sont réunies ici : le modèle les confond sinon."""
+    groups: dict[str, dict[str, dict]] = {}
+    for region, v in day["regions"].items():
+        groups.setdefault(weather_code_to_text(v["weathercode"]), {})[region] = v
+
+    lines = []
+    for sky, regions in groups.items():
+        values = list(regions.values())
+        rain = max(v["pluie"] for v in values)
+        wind = max(v["vent"] for v in values)
+        lines.append(
+            f"- {sky} ({', '.join(regions)}) : {temperature_ranges(values)}"
+            + (f", jusqu'à {rain} mm de pluie" if rain >= 1 else "")
+            + (f", vent fort jusqu'à {wind} km/h" if wind >= WIND_THRESHOLD_KMH else "")
+        )
+    return "\n".join(lines)
+
+def format_trend(day: dict) -> str:
+    """Résumé d'un jour à l'échelle du pays : calculé ici plutôt que laissé au modèle."""
+    values = list(day["regions"].values())
+    skies = Counter(weather_code_to_text(v["weathercode"]) for v in values)
+    wind = max(v["vent"] for v in values)
+    return (
+        f"- {format_day(day)} : surtout {' et '.join(s for s, _ in skies.most_common(2))}, "
+        f"{temperature_ranges(values)}"
+        + (f", vent fort jusqu'à {wind} km/h" if wind >= WIND_THRESHOLD_KMH else "")
+    )
+
+def weather_context(days: list[dict], hour_of_day: int) -> str:
+    """Aujourd'hui et demain par région, puis la tendance des jours suivants."""
+    today, tomorrow, *later = days
+    sections = []
+    # Le soir, la journée est finie : on commence à demain
+    if hour_of_day < 18:
+        sections.append(f"AUJOURD'HUI, {format_day(today)} :\n{format_regions(today)}")
+    sections.append(f"DEMAIN, {format_day(tomorrow)} :\n{format_regions(tomorrow)}")
+    if later:
+        sections.append("TENDANCE DES JOURS SUIVANTS :\n" + "\n".join(map(format_trend, later)))
+    return "\n\n".join(sections)
+
+def announce_weather_national(context: str) -> str:
     system_prompt = (
         f"Tu es un présentateur météo radio. Nous sommes le {date}, il est {hour}.\n"
+        "Fais un bulletin complet et fluide, qui suit l'ordre des sections fournies.\n"
+        "Pour chaque journée détaillée, présente chaque type de temps avec ses régions et ses températures.\n"
+        "Termine par la tendance des jours suivants, si elle est fournie.\n"
         "N'invente rien et base toi uniquement sur ce qui t'es donné en prompt.\n"
         "Ne mentionne ni site web, ni application, ni réseaux sociaux.\n"
-        "Synthétise les données pour ne pas trop te répéter."
+        "N'ajoute aucune appréciation ni aucune évolution dans la journée qui ne figure pas dans les données.\n"
+        "Aucun markdown, aucun emoji : réponds uniquement avec le texte qui sera lu."
     )
-    
-    context = ""
-    for i, d in enumerate(data):
-        dt = datetime.strptime(d['date'], "%Y-%m-%d")
-        # Format : "Vendredi 24 avril"
-        jour_nom = format_date(dt, format='EEEE d MMMM', locale='fr_FR').capitalize()
-        details = []
-        for region, v in d['regions'].items():
-            wind = f", vent fort {v['vent']} km/h" if v["vent"] >= WIND_THRESHOLD_KMH else ""
-            details.append(f"{region}: {v['t_max']}°C ({weather_code_to_text(v['weathercode'])}, {v['pluie']}mm de pluie{wind})")
-        reg_details = ", ".join(details)
-        context += f"{jour_nom} : {reg_details}\n\n"
-    
     prompt = f"DONNÉES MÉTÉO :\n{context}\n\nRédige le bulletin radio :"
-    return call_llm(prompt, system_prompt, temperature=0.3)
+    return call_llm(prompt, system_prompt, temperature=0.0, max_tokens=2048)
 
 def extract_source_name(url: str) -> str:
     """Extrait un nom de média lisible depuis une URL de flux RSS."""
@@ -479,64 +527,43 @@ def extract_source_name(url: str) -> str:
 def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]:
     """Retourne le texte du flash et les titres traités."""
     system_prompt = (
-        "Tu es un présentateur de journal radio expérimenté sur une grande antenne nationale.\n"
-        "Ton objectif est de transformer des dépêches brutes en un flash info fluide, vivant et structuré.\n"
-        "\n"
-        "STRUCTURE OBLIGATOIRE :\n"
-        "- Regroupe les articles par grandes thématiques : International, France, Justice, Culture, Économie, etc.\n"
-        "- Commence chaque thématique par une phrase de transition naturelle (ex: 'Sur le plan international...', 'En France maintenant...', 'Du côté de la justice...', 'Dans l'actualité culturelle...', 'Côté économie...').\n"
-        "- Entre chaque article d'une même thématique, utilise des connecteurs logiques (ex: 'Toujours à l'international...', 'Dans un autre registre...', 'Par ailleurs...', 'On enchaîne avec...').\n"
-        "\n"
-        "RÈGLES ABSOLUES :\n"
-        "- N'annonce QUE les thématiques pour lesquelles tu as une dépêche. Ne dis JAMAIS qu'il n'y a pas d'information dans une rubrique.\n"
-        "- N'INVENTE RIEN. Chaque fait, chiffre, nom propre doit provenir EXACTEMENT du texte fourni.\n"
-        "- COPIE les noms propres tels quels depuis les dépêches. N'en déduis ou n'en corriges AUCUN.\n"
-        "- INTERDIT : compléter ou corriger un nom propre depuis ta mémoire. Si le texte dit 'pape Léon XIV', tu écris 'pape Léon XIV', jamais 'pape François'.\n"
-        "- INTERDIT : Ne mentionne jamais deux fois la même information, même si elle apparaît dans deux dépêches différentes.\n"
-        "- INTERDIT : les formulations 'retour sur', 'rappel de', 'récapitulatif', 'bilan de la semaine'. Le flash info est toujours présenté comme actuel et en direct.\n"
-        "- Chaque changement de zone géographique ou de thématique doit être explicitement annoncé par une phrase de transition.\n"
-        "- Si tu n'es pas certain d'un nom propre, utilise une formulation générique ('le pape', 'le président', 'le ministre') plutôt que d'inventer.\n"
-        "- Développe chaque article avec les détails du résumé : chiffres, lieux, noms, causes, conséquences.\n"
-        "- Commence DIRECTEMENT par la phrase d'accueil radio, sans aucune introduction sur ce que tu vas faire.\n"
-        "- Termine par une courte conclusion de clôture.\n"
-        "\n"
-        "CONTRAINTES TECHNIQUES :\n"
-        "- Aucune indication de mise en scène entre crochets ou parenthèses.\n"
-        "- Aucun markdown (pas de **, ##, tirets de liste, numérotation).\n"
-        "- Tu n'as pas de correspondant ou d'intervenant, ne pas en parler.\n"
-        "- Réponds uniquement avec le texte qui sera lu par la synthèse vocale.\n"
+        "Tu es un présentateur de journal radio. On te donne UNE dépêche : tu la racontes en 3 à 5 phrases.\n"
+        "N'INVENTE RIEN et n'ajoute aucun commentaire : chaque fait, chiffre et nom propre doit venir du texte fourni, "
+        "recopié tel quel. Ne complète rien de mémoire.\n"
+        "Si la dépêche est courte, fais court.\n"
+        "Pas de salutation, pas de transition, pas de conclusion, pas de markdown, pas de crochets ni de parenthèses.\n"
+        "Réponds uniquement avec le texte qui sera lu à l'antenne."
     )
-    all_articles = []
     urls = rss_url.split()
     selected_articles = fetch_and_rank_news(urls, int(target_news_number))
 
     if not selected_articles:
         raise GenerationError("Aucune nouvelle information après filtrage")
 
-    # Construire le contexte avec la source pour chaque article
-    sources_uniques = sorted(list({a.get("source_name") for a in selected_articles}))
-    sources_str = ", ".join(sources_uniques)
+    def transition_of(art):
+        return next((t for key, t in TRANSITIONS.items() if key in art["source"]), None)
 
-    # 2. Construire le contexte pour le LLM
-    formatted_news = ""
-    for art in selected_articles:
-        formatted_news += (
-            f"SOURCE DE CETTE DÉPÊCHE : {art['source_name']}\n" # Source spécifique à l'article
-            f"Titre : {art['title']}\n"
-            f"Détails : {art['summary']}\n\n"
-        )
+    # Les flux généralistes d'abord, comme titres du jour, puis les rubriques dans l'ordre de la configuration
+    selected_articles.sort(key=lambda a: (transition_of(a) is not None, urls.index(a["source"])))
+    sources_str = ", ".join(sorted({a["source_name"] for a in selected_articles}))
 
-    prompt = (
-        f"Nous sommes le {date}. Il est {hour}\n"
-        f"Voici les dépêches à traiter :\n\n{formatted_news}\n"
-        "CONSIGNES DE RÉDACTION :\n"
-        "- Analyse bien le lieu de l'action : si un article parle de la Cour Suprême américaine, ne le place PAS en rubrique 'France'.\n"
-        "- INTERDICTION ABSOLUE de répéter deux fois le même sujet (ex: si deux dépêches parlent des mêmes choses, fusionne-les ou choisis la meilleure).\n"
-        f"- Termine obligatoirement par cette phrase exacte : 'Ces informations nous ont été présentées par {sources_str}.'"
-    )
+    content = [f"Bonjour, voici le flash info du {date}."]
+    last_transition = None
+    # Une dépêche par appel : le modèle ne peut ni en oublier, ni les mélanger
+    for index, art in enumerate(selected_articles, start=1):
+        transition = transition_of(art)
+        if transition and transition != last_transition:
+            content.append(transition)
+        last_transition = transition
+        content.append(call_llm(
+            f"Titre : {art['title']}\nDétails : {art['summary']}",
+            system_prompt, temperature=0.0, max_tokens=512,
+            # Le modèle reste chargé d'une dépêche à l'autre
+            keep_alive=KEEP_ALIVE if index == len(selected_articles) else "5m",
+        ))
+    content.append(f"Ces informations nous ont été présentées par {sources_str}.")
 
-    content = call_llm(prompt, system_prompt, temperature=0.0, max_tokens=4096)
-    return content, [a['title'] for a in selected_articles]
+    return "\n\n".join(content), [a['title'] for a in selected_articles]
 
 # ---------------------------
 # 🔊 Generate TTS
@@ -587,16 +614,13 @@ def produce_audio(content: str, name: str) -> None:
 # ---------------------------
 # commande -> nombre d'arguments attendus
 COMMANDS = {
-    "podcast": 1, "news": 2,
-    "meteo": 0, "meteo_demain": 0, "meteo_semaine": 0,
+    "news": 2,
+    "meteo": 0,
     "meteo_ville": 1, "meteo_ville_demain": 1, "meteo_ville_semaine": 1,
 }
 
 def run(command: str, args: list[str]) -> None:
     match command:
-        case "podcast":
-            produce_audio(anounce_podcast(args[0]), "announce")
-
         case "news":
             content, titles = anounce_news(args[0], int(args[1]))
             produce_audio(content, "news")
@@ -604,16 +628,8 @@ def run(command: str, args: list[str]) -> None:
             save_history(titles)
 
         case "meteo":
-            data = OpenMeteoClient().get_national_today_forecast()
-            produce_audio(announce_weather_national([data]), "weather")
-
-        case "meteo_demain":
-            data = OpenMeteoClient().get_national_tomorrow_forecast()
-            produce_audio(announce_weather_national([data]), "weather")
-
-        case "meteo_semaine":
-            data = OpenMeteoClient().get_national_weekly_forecast()
-            produce_audio(announce_weather_national(data), "weather")
+            days = OpenMeteoClient().get_national_weekly_forecast()
+            produce_audio(announce_weather_national(weather_context(days, datetime.now().hour)), "weather")
 
         case "meteo_ville":
             weather = OpenMeteoClient().get_weather_by_city(args[0])

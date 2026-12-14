@@ -3,9 +3,7 @@
 # run.sh — Launch the radio generator
 # Usage:
 #   ./run.sh "news" "rss feed url"     # gen news
-#   ./run.sh "meteo" 		       # gen forecast for today
-#   ./run.sh "meteo_demain"	       # gen forecast for tomorrow
-#   ./run.sh "podcast" 		       # gen announce for podcast
+#   ./run.sh "meteo" 		       # gen full forecast for France
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
