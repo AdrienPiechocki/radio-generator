@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from collections import Counter
 from urllib.parse import urlparse
+from xml.sax.saxutils import escape
 from babel.dates import format_date
 
 now = datetime.now()
@@ -45,6 +46,10 @@ MAX_SUMMARY_CHARS = 1500
 HTTP_TIMEOUT = 15
 MAX_RETRIES = 3
 VOICE = "fr-FR-HenriNeural"
+# edge-tts coupe les textes de plus de 4096 octets, même en pleine phrase : on découpe avant lui
+TTS_MAX_BYTES = 3500
+# L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
+TTS_BYTES_PER_SECOND = 48_000 // 8
 
 # Seuil en km/h à partir duquel le vent est mentionné
 WIND_THRESHOLD_KMH = 50
@@ -555,15 +560,16 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]
     # Une dépêche par appel : le modèle ne peut ni en oublier, ni les mélanger
     for index, art in enumerate(selected_articles, start=1):
         transition = transition_of(art)
-        if transition and transition != last_transition:
-            content.append(transition)
+        announced = transition if transition != last_transition else None
         last_transition = transition
-        content.append(call_llm(
+        passage = call_llm(
             f"Titre : {art['title']}\nDétails : {art['summary']}",
             system_prompt, temperature=0.0, max_tokens=512,
             # Le modèle reste chargé d'une dépêche à l'autre
             keep_alive=KEEP_ALIVE if index == len(selected_articles) else "5m",
-        ))
+        )
+        # La rubrique se lie à la phrase suivante : seule, elle hache le rythme
+        content.append(f"{announced.rstrip('.')} : {passage}" if announced else passage)
     content.append(f"Ces informations nous ont été présentées par {sources_str}.")
 
     return "\n\n".join(content), [a['title'] for a in selected_articles]
@@ -571,17 +577,32 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[str, list[str]]
 # ---------------------------
 # 🔊 Generate TTS
 # ---------------------------
+def split_for_tts(text: str) -> list[str]:
+    """Des blocs de phrases entières, assez courts pour être synthétisés d'un seul tenant."""
+    chunks = [""]
+    for sentence in re.split(r'(?:(?<=[.!?…])|(?<=[.!?…]["»]))\s+', text):
+        joined = f"{chunks[-1]} {sentence}".strip()
+        if chunks[-1] and len(escape(joined).encode()) > TTS_MAX_BYTES:
+            chunks.append(sentence)
+        else:
+            chunks[-1] = joined
+    return chunks
+
 async def generate_audio_and_subs(text, voice, audio_path, srt_path):
-    communicate = edge_tts.Communicate(text, voice)
     submaker = edge_tts.SubMaker()
+    written = 0
 
     with open(audio_path, "wb") as f:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            # MODIFICATION ICI : On accepte les phrases si les mots sont absents
-            elif chunk["type"] in ["WordBoundary", "SentenceBoundary"]:
-                submaker.feed(chunk)
+        for chunk_text in split_for_tts(text):
+            # Les sous-titres de ce bloc commencent là où finit l'audio déjà écrit (unité : 100 ns)
+            start = written * 10_000_000 // TTS_BYTES_PER_SECOND
+            async for chunk in edge_tts.Communicate(chunk_text, voice).stream():
+                if chunk["type"] == "audio":
+                    f.write(chunk["data"])
+                    written += len(chunk["data"])
+                # MODIFICATION ICI : On accepte les phrases si les mots sont absents
+                elif chunk["type"] in ["WordBoundary", "SentenceBoundary"]:
+                    submaker.feed({**chunk, "offset": chunk["offset"] + start})
 
     # On vérifie si on a récupéré quelque chose
     subtitles = submaker.get_srt()
