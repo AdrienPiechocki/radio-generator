@@ -255,6 +255,8 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
     log.info(f"Article le plus récent : {all_articles[0]['published']} — {all_articles[0]['title']}")
 
     history, today_titles = load_history()
+    if os.getenv("RADIO_REPEAT_TODAY"):   # flash refait : les titres déjà dits aujourd'hui reviennent
+        today_titles = []
     top_articles = select_top_news(all_articles, top_k=target_news_number,
                                    history=history, today_titles=today_titles)
 
