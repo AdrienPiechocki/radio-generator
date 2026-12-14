@@ -2,6 +2,7 @@ import sys
 import asyncio
 import edge_tts
 import re
+import math
 import ollama
 import os
 import json
@@ -78,6 +79,8 @@ TRANSITIONS = {
     "environnement": "L'environnement.",
 }
 SIMILARITY_THRESHOLD = 0.6
+# Au-delà, deux dépêches d'un même flash parlent du même sujet (vocabulaire du titre et du résumé)
+SUBJECT_THRESHOLD = 0.25
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".news_history.json")
 
 # ---------------------------
@@ -147,6 +150,22 @@ def is_similar(a: str, b: str) -> bool:
     """Calcule le ratio de similarité entre deux chaînes."""
     return SequenceMatcher(None, a.lower(), b.lower()).ratio() > SIMILARITY_THRESHOLD
 
+def subject_vectors(articles: list[dict]) -> list[dict[str, float]]:
+    """Un vecteur TF-IDF par dépêche : les mots rares parmi les dépêches du jour pèsent le plus."""
+    # Mots d'au moins 4 lettres, coupés à 6 pour réunir pluriels et accords ; le titre compte double
+    counts = [Counter(word[:6] for word in re.findall(r"\w{4,}", f"{a['title']} {a['title']} {a['summary']}".lower()))
+              for a in articles]
+    spread = Counter(word for words in counts for word in words)
+    vectors = []
+    for words in counts:
+        vector = {w: (1 + math.log(n)) * math.log(len(counts) / spread[w]) for w, n in words.items()}
+        norm = math.sqrt(sum(x * x for x in vector.values())) or 1
+        vectors.append({w: x / norm for w, x in vector.items()})
+    return vectors
+
+def subject_similarity(a: dict[str, float], b: dict[str, float]) -> float:
+    return sum(x * b.get(w, 0) for w, x in a.items())
+
 def select_top_news(articles: list[dict], top_k: int = 6, history: Optional[list[str]] = None,
                     today_titles: Optional[list[str]] = None):
     history = history or []
@@ -187,14 +206,25 @@ def select_top_news(articles: list[dict], top_k: int = 6, history: Optional[list
     for art in filtered_articles:
         per_feed.setdefault(art["source"], []).append(art)
 
+    # Un sujet n'est dit qu'une fois, même si les titres diffèrent : la dépêche suivante prend la place
+    vectors = {id(art): vector for art, vector in zip(articles, subject_vectors(articles))}
     selected = []
     for rank in range(max(map(len, per_feed.values()))):
-        selected.extend(feed[rank] for feed in per_feed.values() if rank < len(feed))
+        for feed in per_feed.values():
+            if rank >= len(feed) or len(selected) >= top_k:
+                continue
+            art = feed[rank]
+            twin = next((s for s in selected
+                         if subject_similarity(vectors[id(art)], vectors[id(s)]) > SUBJECT_THRESHOLD), None)
+            if twin:
+                log.info(f"Filtre même sujet : {art['title']} -> {twin['title']}")
+            else:
+                selected.append(art)
         if len(selected) >= top_k:
             break
 
-    log.info(f"Articles sélectionnés : {min(len(selected), top_k)}")
-    return selected[:top_k]
+    log.info(f"Articles sélectionnés : {len(selected)}")
+    return selected
 
 def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articles: int = 20):
     all_articles = []
@@ -224,7 +254,11 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
             else:
                 summary = entry.get("summary", "") or entry.get("description", "")
 
-            summary = clean_html(summary)[:MAX_SUMMARY_CHARS]
+            summary = clean_html(summary)[:MAX_SUMMARY_CHARS].strip()
+            # Avec le titre seul, le modèle invente le reste
+            if not summary:
+                log.info(f"Filtre sans résumé : {title}")
+                continue
 
             # Récupérer la date de publication
             published = entry.get("published_parsed") or entry.get("updated_parsed")
