@@ -53,7 +53,7 @@ TTS_MAX_BYTES = 3500
 # L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
 TTS_BYTES_PER_SECOND = 48_000 // 8
 # Silence ajouté entre deux sujets du flash, en secondes
-TOPIC_PAUSE_SECONDS = 1.0
+TOPIC_PAUSE_SECONDS = 0.5
 # Une trame MP3 muette au format d'edge-tts (24 kHz, 48 kbit/s, mono) : 144 octets pour 24 ms
 SILENT_FRAME = b"\xff\xf3\x64\xc4" + bytes(140)
 
@@ -596,7 +596,7 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[list[str], list
     selected_articles.sort(key=lambda a: (transition_of(a) is not None, urls.index(a["source"])))
     sources_str = ", ".join(sorted({a["source_name"] for a in selected_articles}))
 
-    content = [f"Bonjour, voici le flash info du {date}."]
+    content = [f"Voici le flash info du {date}."]
     last_transition = None
     # Une dépêche par appel : le modèle ne peut ni en oublier, ni les mélanger
     for index, art in enumerate(selected_articles, start=1):
