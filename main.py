@@ -359,6 +359,9 @@ def clean_text(text: str) -> str:
     # Formules d'invitation (restez informés, suivez notre direct…) : jamais lues à l'antenne
     text = re.sub(r"[^.!?\n]*\b(?:restez|rester|suivez|suivre notre|retrouvez|rejoignez)\b[^.!?\n]*"
                   r"\b(?:inform\w*|direct|live|avec nous|en continu|antenne)\b[^.!?\n]*[.!?]?", '', text, flags=re.IGNORECASE)
+    # Correspondants et « direct » : jamais évoqués, la phrase entière est retirée
+    text = re.sub(r"[^.!?\n]*(?:\bcorrespondant\w*|\ben direct\b|\ble direct\b|\bdirect\s*:)[^.!?\n]*[.!?]?",
+                  '', text, flags=re.IGNORECASE)
     text = re.sub(r'#+\s*', '', text)                              # ## titres
     text = re.sub(r'(?m)^\s*\d{1,2}[\).]\s+', '', text)            # 1. 2. 3.
     text = re.sub(r'\*{1,2}(.*?)\*{1,2}', r'\1', text)            # **gras**
@@ -596,6 +599,7 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[list[str], list
         "Si la dépêche est courte, fais court.\n"
         "Pas de salutation, pas de transition, pas de conclusion, pas de markdown, pas de crochets ni de parenthèses.\n"
         "Jamais d'invitation à l'auditeur (« restez informés », « suivez notre direct », « restez avec nous », « à suivre »…) ni de renvoi vers un site ou un direct.\n"
+        "Ne mentionne jamais les correspondants (« notre correspondant à… », « envoyé spécial ») ni le mot « direct » (« en direct », « le direct », « Direct : »…) : raconte seulement les faits.\n"
         "Réponds uniquement avec le texte qui sera lu à l'antenne."
     )
     urls = rss_url.split()
