@@ -49,6 +49,8 @@ HTTP_TIMEOUT = 15
 MAX_RETRIES = 3
 # Voix anglophone multilingue : elle parle français et dit les anglicismes et les sigles nativement
 VOICE = "en-US-BrianMultilingualNeural"
+# Débit de la voix par rapport à sa vitesse naturelle (« +5% » = 5 % plus vite, « -5% » = plus lent)
+VOICE_RATE = "+12%"
 # edge-tts coupe les textes de plus de 4096 octets, même en pleine phrase : on découpe avant lui
 TTS_MAX_BYTES = 3500
 # L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
@@ -661,7 +663,7 @@ async def generate_audio_and_subs(blocks, voice, audio_path, srt_path):
             for chunk_text in split_for_tts(text):
                 # Les sous-titres de ce bloc commencent là où finit l'audio déjà écrit (unité : 100 ns)
                 start = written * 10_000_000 // TTS_BYTES_PER_SECOND
-                async for chunk in edge_tts.Communicate(chunk_text, voice).stream():
+                async for chunk in edge_tts.Communicate(chunk_text, voice, rate=VOICE_RATE).stream():
                     if chunk["type"] == "audio":
                         written += f.write(chunk["data"])
                     # MODIFICATION ICI : On accepte les phrases si les mots sont absents
