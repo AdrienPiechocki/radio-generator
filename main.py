@@ -50,7 +50,7 @@ MAX_RETRIES = 3
 # Voix anglophone multilingue : elle parle français et dit les anglicismes et les sigles nativement
 VOICE = "en-US-BrianMultilingualNeural"
 # Débit de la voix par rapport à sa vitesse naturelle (« +5% » = 5 % plus vite, « -5% » = plus lent)
-VOICE_RATE = "+12%"
+VOICE_RATE = "+10%"
 # edge-tts coupe les textes de plus de 4096 octets, même en pleine phrase : on découpe avant lui
 TTS_MAX_BYTES = 3500
 # L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
