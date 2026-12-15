@@ -73,6 +73,21 @@ class WavWriter:
             self._wav.close()
 
 
+def _wrap(text: str) -> list[str]:
+    """Coupe un morceau trop long entre deux mots, en parts égales."""
+    if len(text) <= CUE_MAX_CHARS:
+        return [text]
+    count = -(-len(text) // CUE_MAX_CHARS)
+    words, lines, current = text.split(), [], ""
+    for word in words:
+        if current and len(current) + len(word) + 1 > len(text) / count + 8:
+            lines.append(current)
+            current = word
+        else:
+            current = f"{current} {word}".strip()
+    return lines + [current]
+
+
 def cues(phrases: list[dict], offset: float) -> list[tuple[float, float, str]]:
     """Sous-titres : chaque phrase est coupée aux virgules en morceaux courts, répartis au prorata des lettres."""
     result = []
@@ -85,6 +100,7 @@ def cues(phrases: list[dict], offset: float) -> list[tuple[float, float, str]]:
             else:
                 current = f"{current} {part}".strip()
         pieces.append(current)
+        pieces = [chunk for piece in pieces for chunk in _wrap(piece)]
         total = sum(len(p) for p in pieces) or 1
         start = offset + phrase["debut"]
         span = phrase["fin"] - phrase["debut"]
