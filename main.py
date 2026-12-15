@@ -16,6 +16,7 @@ from difflib import SequenceMatcher
 from collections import Counter
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape
+import voix_perso
 from babel.dates import format_date
 
 now = datetime.now()
@@ -680,6 +681,20 @@ async def generate_audio_and_subs(blocks, voice, audio_path, srt_path):
         else:
             f.write(subtitles)
 
+def generate_audio_and_subs_local(blocks, audio_path, srt_path):
+    """Même sortie qu'avec edge-tts, mais la voix vient du serveur VOIX_URL."""
+    writer = voix_perso.WavWriter(audio_path)
+    all_cues = []
+    try:
+        for index, text in enumerate(blocks):
+            if index:
+                writer.silence(TOPIC_PAUSE_SECONDS)
+            wav, phrases = voix_perso.synthesize(text)
+            all_cues += voix_perso.cues(phrases, writer.add(wav))
+    finally:
+        writer.close()
+    voix_perso.write_vtt(srt_path, all_cues)
+
 def produce_audio(content: str | list[str], name: str) -> None:
     """Écrit <name>.wav et <name>.vtt, sans jamais laisser de fichier partiel.
 
@@ -692,7 +707,10 @@ def produce_audio(content: str | list[str], name: str) -> None:
     audio_path, srt_path = f"./{name}.wav", f"./{name}.vtt"
     tmp_audio, tmp_srt = f"./{name}.tmp.wav", f"./{name}.tmp.vtt"
     try:
-        asyncio.run(generate_audio_and_subs(blocks, VOICE, tmp_audio, tmp_srt))
+        if voix_perso.enabled():
+            generate_audio_and_subs_local(blocks, tmp_audio, tmp_srt)
+        else:
+            asyncio.run(generate_audio_and_subs(blocks, VOICE, tmp_audio, tmp_srt))
         # Les sous-titres d'abord : la présence du .wav signale que tout est prêt
         os.replace(tmp_srt, srt_path)
         os.replace(tmp_audio, audio_path)

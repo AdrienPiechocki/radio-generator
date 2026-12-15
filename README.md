@@ -12,6 +12,17 @@ Generate radio audios (with subtitles) in French.
 ./run.sh "meteo"                        # full bulletin for France: today, tomorrow, coming days
 ```
 
+## Custom voice (optional)
+
+By default the voice comes from `edge-tts`. If the environment variable `VOIX_URL` points to a compatible
+text-to-speech server (`POST {VOIX_URL}/tts` with `{"text": "..."}`, answering `{"wav_b64", "phrases": [{"texte", "debut", "fin"}]}`),
+the audio is spoken by that server instead and the output is a real WAV file. No voice or model is shipped with this
+repository. If the server is unreachable, the generation fails: there is no silent fallback to another voice.
+
+```bash
+VOIX_URL=http://127.0.0.1:8123 ./run.sh "meteo"
+```
+
 ## On-demand model loading
 
 The model is unloaded from Ollama right after each call. Settings:
