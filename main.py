@@ -63,6 +63,12 @@ WIND_THRESHOLD_KMH = 50
 HISTORY_DAYS = 3
 # Formats qui ne sont pas des dépêches : lus tels quels, ils trompent le modèle
 SKIPPED_PREFIXES = ("podcast", "vrai ou faux", "infographie", "quiz", "les informés")
+# Contenus commerciaux (partenariats, bons plans, codes promo) : jamais lus à l'antenne
+AD_PATTERN = re.compile(
+    r"contenu (?:sponsoris|partenaire|commercial)|partenariat commercial|publi-?reportage|article sponsoris|"
+    r"\bsponsoris|\bbons? plans?\b|code promo|codes promo|\bsoldes?\b|\bpromo(?:tion)?s?\b|"
+    r"meilleures? offres?|comparateur|\bpub\b|\bpublicit|affili|/sponsor|/partenaire|/bons?-plans?|/shopping",
+    re.IGNORECASE)
 # Phrase dite en entrant dans une rubrique, reconnue à un morceau de l'URL du flux
 TRANSITIONS = {
     "monde": "À l'international.",
@@ -254,6 +260,10 @@ def fetch_and_rank_news(rss_urls: list[str], target_news_number: int, max_articl
             else:
                 summary = entry.get("summary", "") or entry.get("description", "")
 
+            if AD_PATTERN.search(" ".join([title, entry.get("link", ""), *(t.get("term", "") for t in entry.get("tags", []))])):
+                log.info(f"Filtre publicitaire : {title}")
+                continue
+
             summary = clean_html(summary)[:MAX_SUMMARY_CHARS].strip()
             # Avec le titre seul, le modèle invente le reste
             if not summary:
@@ -343,6 +353,9 @@ def clean_text(text: str) -> str:
     for pattern in meta_patterns:
         text = re.sub(pattern, '', text, flags=re.IGNORECASE | re.DOTALL)
 
+    # Formules d'invitation (restez informés, suivez notre direct…) : jamais lues à l'antenne
+    text = re.sub(r"[^.!?\n]*\b(?:restez|rester|suivez|suivre notre|retrouvez|rejoignez)\b[^.!?\n]*"
+                  r"\b(?:inform\w*|direct|live|avec nous|en continu|antenne)\b[^.!?\n]*[.!?]?", '', text, flags=re.IGNORECASE)
     text = re.sub(r'#+\s*', '', text)                              # ## titres
     text = re.sub(r'(?m)^\s*\d{1,2}[\).]\s+', '', text)            # 1. 2. 3.
     text = re.sub(r'\*{1,2}(.*?)\*{1,2}', r'\1', text)            # **gras**
@@ -579,6 +592,7 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[list[str], list
         "recopié tel quel. Ne complète rien de mémoire.\n"
         "Si la dépêche est courte, fais court.\n"
         "Pas de salutation, pas de transition, pas de conclusion, pas de markdown, pas de crochets ni de parenthèses.\n"
+        "Jamais d'invitation à l'auditeur (« restez informés », « suivez notre direct », « restez avec nous », « à suivre »…) ni de renvoi vers un site ou un direct.\n"
         "Réponds uniquement avec le texte qui sera lu à l'antenne."
     )
     urls = rss_url.split()
