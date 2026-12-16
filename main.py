@@ -506,49 +506,86 @@ def anounce_weather_week(weather: WeatherResult):
 def format_day(day: dict) -> str:
     return format_date(datetime.strptime(day["date"], "%Y-%m-%d"), format='EEEE d MMMM', locale='fr_FR').capitalize()
 
+# Pour chaque ciel : la phrase dite avant les villes, et le nom employé dans la tendance
+SKY_PHRASES = {
+    "ciel dégagé": ("le soleil brillera", "du soleil"),
+    "quasi dégagé": ("le soleil dominera", "du soleil"),
+    "partiellement nuageux": ("soleil et nuages se partageront le ciel", "des éclaircies"),
+    "couvert": ("le ciel restera gris", "un ciel gris"),
+    "brouillard": ("le brouillard sera au rendez-vous", "du brouillard"),
+    "brouillard givrant": ("attention au brouillard givrant", "du brouillard givrant"),
+    "bruine légère": ("une petite bruine est attendue", "un peu de bruine"),
+    "bruine": ("il faudra compter avec la bruine", "de la bruine"),
+    "bruine dense": ("une bruine épaisse est attendue", "une bruine épaisse"),
+    "bruine verglaçante": ("méfiez-vous de la bruine verglaçante", "de la bruine verglaçante"),
+    "pluie légère": ("quelques petites pluies sont prévues", "des pluies faibles"),
+    "pluie modérée": ("la pluie s'invite", "de la pluie"),
+    "pluie forte": ("de fortes pluies sont attendues", "de fortes pluies"),
+    "pluie verglaçante": ("méfiez-vous de la pluie verglaçante", "de la pluie verglaçante"),
+    "neige légère": ("quelques flocons sont attendus", "quelques flocons"),
+    "neige": ("la neige s'invite", "de la neige"),
+    "fortes chutes de neige": ("de fortes chutes de neige sont attendues", "de fortes chutes de neige"),
+    "neige en grains": ("de la neige en grains est attendue", "de la neige en grains"),
+    "averses": ("des averses sont à prévoir", "des averses"),
+    "fortes averses": ("de fortes averses sont à prévoir", "de fortes averses"),
+    "averses de neige": ("des averses de neige sont à prévoir", "des averses de neige"),
+    "fortes averses de neige": ("de fortes averses de neige sont à prévoir", "de fortes averses de neige"),
+    "orage": ("des orages sont à prévoir", "des orages"),
+    "orage avec grêle": ("des orages de grêle sont à prévoir", "des orages de grêle"),
+    "orage avec forte grêle": ("de violents orages de grêle sont à prévoir", "de violents orages de grêle"),
+    "conditions variables": ("le temps sera changeant", "un temps changeant"),
+}
+
 def say_number(value: float) -> str:
     text = f"{abs(value):g}".replace(".", ",")
     return f"moins {text}" if value < 0 else text
 
 def say_range(low: float, high: float) -> str:
-    return f"{say_number(low)} degrés" if low == high else f"de {say_number(low)} à {say_number(high)} degrés"
+    return f"{say_number(low)} degrés" if low == high else f"entre {say_number(low)} et {say_number(high)} degrés"
 
-def say_sky(code: int) -> str:
-    sky = weather_code_to_text(code)
-    if sky in ("dégagé", "quasi dégagé", "partiellement nuageux", "couvert"):
-        sky = f"ciel {sky}"
-    return sky
-
-def say_city(v: dict) -> str:
-    text = f"à {v['ville']}, {say_range(v['t_min'], v['t_max'])}"
+def say_city(v: dict, first: bool) -> str:
+    temperatures = say_range(v["t_min"], v["t_max"])
+    text = f"à {v['ville']}, où il fera {temperatures}" if first else f"à {v['ville']}, {temperatures}"
     if v["pluie"] >= 1:
         unit = "millimètres" if v["pluie"] >= 2 else "millimètre"
         text += f" avec {say_number(v['pluie'])} {unit} de pluie"
     if v["vent"] >= WIND_THRESHOLD_KMH:
-        text += f" et un vent jusqu'à {v['vent']} kilomètres heure"
+        text += f" et des rafales à {v['vent']} kilomètres heure"
     return text
 
 def say_day(day: dict) -> str:
-    """Une phrase par type de ciel, avec ses villes."""
+    """Une ou deux phrases par type de ciel, avec ses villes."""
     groups: dict[str, list[dict]] = {}
     for v in day["regions"].values():
-        groups.setdefault(say_sky(v["weathercode"]), []).append(v)
+        groups.setdefault(weather_code_to_text(v["weathercode"]), []).append(v)
 
+    links = ("", "Ailleurs, ", "", "", "Par ailleurs, ")
     sentences = []
-    for sky, cities in groups.items():
-        sentences.append(f"{sky[0].upper()}{sky[1:]} {' ; '.join(map(say_city, cities))}.")
+    for index, (sky, cities) in enumerate(groups.items()):
+        link = links[index % len(links)]
+        if index and index == len(groups) - 1:
+            link = "Enfin, "
+        phrase = SKY_PHRASES[sky][0]
+        # Au-delà de quatre villes, la phrase devient trop longue à suivre
+        for start in range(0, len(cities), 4):
+            spoken = [say_city(v, i == 0) for i, v in enumerate(cities[start:start + 4])]
+            listed = spoken[0] if len(spoken) == 1 else f"{', '.join(spoken[:-1])}, et {spoken[-1]}"
+            opening = f"{link}{phrase}" if start == 0 else "même chose"
+            sentences.append(f"{opening[0].upper()}{opening[1:]} {listed}.")
     return " ".join(sentences)
 
-def say_trend(day: dict) -> str:
+def say_trend(day: dict, index: int) -> str:
     """Résumé d'un jour à l'échelle du pays."""
     values = list(day["regions"].values())
-    skies = Counter(say_sky(v["weathercode"]) for v in values)
+    common = Counter(SKY_PHRASES[weather_code_to_text(v["weathercode"])][1] for v in values).most_common(2)
+    skies = " et ".join(name for name, _ in common)
     lows, highs = [v["t_min"] for v in values], [v["t_max"] for v in values]
     wind = max(v["vent"] for v in values)
+    opening = ("on attend surtout", "place surtout à", "il y aura surtout")[index % 3]
     return (
-        f"{format_day(day)} : surtout {' et '.join(s for s, _ in skies.most_common(2))}. "
-        f"Minimales {say_range(min(lows), max(lows))}, maximales {say_range(min(highs), max(highs))}."
-        + (f" Vent jusqu'à {wind} kilomètres heure." if wind >= WIND_THRESHOLD_KMH else "")
+        f"{format_day(day)}, {opening} {skies}. "
+        f"Le matin, il fera {say_range(min(lows), max(lows))}, et l'après-midi {say_range(min(highs), max(highs))}."
+        + (f" Le vent soufflera jusqu'à {wind} kilomètres heure." if wind >= WIND_THRESHOLD_KMH else "")
     )
 
 def national_bulletin(days: list[dict], hour_of_day: int) -> list[str]:
@@ -558,11 +595,14 @@ def national_bulletin(days: list[dict], hour_of_day: int) -> list[str]:
     blocks = []
     # Le soir, la journée est finie : on commence à demain
     if hour_of_day < 18:
-        blocks.append(f"Aujourd'hui, {format_day(today).lower()}. {say_day(today)}")
-    blocks.append(f"Demain, {format_day(tomorrow).lower()}. {say_day(tomorrow)}")
+        blocks.append(f"Commençons par ce {format_day(today).lower()}. {say_day(today)}")
+        blocks.append(f"Passons à demain, {format_day(tomorrow).lower()}. {say_day(tomorrow)}")
+    else:
+        blocks.append(f"Voyons le temps de demain, {format_day(tomorrow).lower()}. {say_day(tomorrow)}")
     if later:
-        blocks.append("Les jours suivants. " + " ".join(map(say_trend, later)))
-    blocks[0] = f"Voici la météo. {blocks[0]}"
+        blocks.append("Et pour la suite ? " + " ".join(say_trend(day, i) for i, day in enumerate(later)))
+    blocks[0] = f"Bonjour, voici la météo. {blocks[0]}"
+    blocks[-1] += " Voilà pour la météo."
     return blocks
 
 def extract_source_name(url: str) -> str:
