@@ -41,21 +41,21 @@ class WeatherResult:
     forecast: List[DailyForecast]
 
 
-# Une ville de référence par région métropolitaine (lat, lon)
+# Une ville de référence par région métropolitaine (nom, lat, lon)
 REGIONS = {
-    "Auvergne-Rhône-Alpes": (45.76, 4.84),        # Lyon
-    "Bourgogne-Franche-Comté": (47.32, 5.04),     # Dijon
-    "Bretagne": (48.11, -1.68),                   # Rennes
-    "Centre-Val de Loire": (47.90, 1.90),         # Orléans
-    "Corse": (41.93, 8.74),                       # Ajaccio
-    "Grand Est": (48.57, 7.75),                   # Strasbourg
-    "Hauts-de-France": (50.63, 3.06),             # Lille
-    "Île-de-France": (48.86, 2.35),               # Paris
-    "Normandie": (49.44, 1.10),                   # Rouen
-    "Nouvelle-Aquitaine": (44.84, -0.58),         # Bordeaux
-    "Occitanie": (43.60, 1.44),                   # Toulouse
-    "Pays de la Loire": (47.22, -1.55),           # Nantes
-    "Provence-Alpes-Côte d'Azur": (43.30, 5.37),  # Marseille
+    "Auvergne-Rhône-Alpes": ("Lyon", 45.76, 4.84),
+    "Bourgogne-Franche-Comté": ("Dijon", 47.32, 5.04),
+    "Bretagne": ("Rennes", 48.11, -1.68),
+    "Centre-Val de Loire": ("Orléans", 47.90, 1.90),
+    "Corse": ("Ajaccio", 41.93, 8.74),
+    "Grand Est": ("Strasbourg", 48.57, 7.75),
+    "Hauts-de-France": ("Lille", 50.63, 3.06),
+    "Île-de-France": ("Paris", 48.86, 2.35),
+    "Normandie": ("Rouen", 49.44, 1.10),
+    "Nouvelle-Aquitaine": ("Bordeaux", 44.84, -0.58),
+    "Occitanie": ("Toulouse", 43.60, 1.44),
+    "Pays de la Loire": ("Nantes", 47.22, -1.55),
+    "Provence-Alpes-Côte d'Azur": ("Marseille", 43.30, 5.37),
 }
 
 HTTP_TIMEOUT = 15
@@ -165,8 +165,8 @@ class OpenMeteoClient:
     # -------------------------
     def get_national_weekly_forecast(self, days: int = 5) -> List[Dict]:
         params = {
-            "latitude": ",".join(str(lat) for lat, _ in REGIONS.values()),
-            "longitude": ",".join(str(lon) for _, lon in REGIONS.values()),
+            "latitude": ",".join(str(lat) for _, lat, _ in REGIONS.values()),
+            "longitude": ",".join(str(lon) for _, _, lon in REGIONS.values()),
             "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,weathercode,wind_speed_10m_max",
             "timezone": "Europe/Paris",
             "forecast_days": days,
@@ -185,6 +185,7 @@ class OpenMeteoClient:
             for region, response in zip(REGIONS, responses):
                 d = response["daily"]
                 regions[region] = {
+                    "ville": REGIONS[region][0],
                     "t_max": round(d["temperature_2m_max"][day_idx]),
                     "t_min": round(d["temperature_2m_min"][day_idx]),
                     "pluie": round(d["precipitation_sum"][day_idx], 1),

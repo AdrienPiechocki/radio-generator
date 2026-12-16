@@ -29,7 +29,7 @@ The model is unloaded from Ollama right after each call. Settings:
 
 | Variable | Default | Role |
 |----------|---------|------|
-| `RADIO_MODEL` | `gemma3n` | Ollama model |
+| `RADIO_MODEL` | `gemma4:latest` | Ollama model |
 | `RADIO_KEEP_ALIVE` | `0` | How long Ollama keeps the model loaded, e.g. `5m` to chain generations |
 
 The script exits with a non-zero code if generation fails; no partial `.wav` / `.vtt` is written.

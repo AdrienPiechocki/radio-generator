@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 # ---------------------------
 # ⚙️ Config
 # ---------------------------
-MODEL = os.getenv("RADIO_MODEL", "gemma3n")
+MODEL = os.getenv("RADIO_MODEL", "gemma4:latest")
 # Durée pendant laquelle Ollama garde le modèle en mémoire après un appel.
 # "0" = déchargement immédiat (génération à la demande). Ex : "5m" pour enchaîner.
 KEEP_ALIVE = os.getenv("RADIO_KEEP_ALIVE", "0")
@@ -341,6 +341,8 @@ def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_toke
                     "num_ctx": NUM_CTX,
                 },
                 keep_alive=keep_alive,
+                # La réflexion préalable du modèle allonge beaucoup l'attente pour ces textes courts
+                think=False,
             )
             content = response["message"]["content"].strip()
             if not content:
@@ -510,22 +512,17 @@ def temperature_ranges(values: list[dict]) -> str:
     return f"minimales {span('t_min')}, maximales {span('t_max')}"
 
 def format_regions(day: dict) -> str:
-    """Les régions qui partagent le même ciel sont réunies ici : le modèle les confond sinon."""
-    groups: dict[str, dict[str, dict]] = {}
+    """Les villes qui partagent le même ciel sont réunies ici : le modèle les confond sinon."""
+    groups: dict[str, list[str]] = {}
     for region, v in day["regions"].items():
-        groups.setdefault(weather_code_to_text(v["weathercode"]), {})[region] = v
+        details = f"{v['t_min']} à {v['t_max']}°C"
+        if v["pluie"] >= 1:
+            details += f", {v['pluie']} mm de pluie"
+        if v["vent"] >= WIND_THRESHOLD_KMH:
+            details += f", vent fort jusqu'à {v['vent']} km/h"
+        groups.setdefault(weather_code_to_text(v["weathercode"]), []).append(f"{v['ville']} ({region}) : {details}")
 
-    lines = []
-    for sky, regions in groups.items():
-        values = list(regions.values())
-        rain = max(v["pluie"] for v in values)
-        wind = max(v["vent"] for v in values)
-        lines.append(
-            f"- {sky} ({', '.join(regions)}) : {temperature_ranges(values)}"
-            + (f", jusqu'à {rain} mm de pluie" if rain >= 1 else "")
-            + (f", vent fort jusqu'à {wind} km/h" if wind >= WIND_THRESHOLD_KMH else "")
-        )
-    return "\n".join(lines)
+    return "\n".join(f"- {sky} :\n" + "\n".join(f"  - {city}" for city in cities) for sky, cities in groups.items())
 
 def format_trend(day: dict) -> str:
     """Résumé d'un jour à l'échelle du pays : calculé ici plutôt que laissé au modèle."""
@@ -554,15 +551,25 @@ def announce_weather_national(context: str) -> str:
     system_prompt = (
         f"Tu es un présentateur météo radio. Nous sommes le {date}, il est {hour}.\n"
         "Fais un bulletin complet et fluide, qui suit l'ordre des sections fournies.\n"
-        "Pour chaque journée détaillée, présente chaque type de temps avec ses régions et ses températures.\n"
-        "Termine par la tendance des jours suivants, si elle est fournie.\n"
+        "Pour chaque journée détaillée, présente chaque type de temps, puis cite chacune de ses villes avec ses températures.\n"
+        "Varie les tournures pour que la liste des villes reste agréable à écouter.\n"
+        "Écris les nombres en chiffres. Ne parle de pluie ou de vent pour une ville que si sa ligne en donne.\n"
         "N'invente rien et base toi uniquement sur ce qui t'es donné en prompt.\n"
         "Ne mentionne ni site web, ni application, ni réseaux sociaux.\n"
         "N'ajoute aucune appréciation ni aucune évolution dans la journée qui ne figure pas dans les données.\n"
         "Aucun markdown, aucun emoji : réponds uniquement avec le texte qui sera lu."
     )
-    prompt = f"DONNÉES MÉTÉO :\n{context}\n\nRédige le bulletin radio :"
-    return call_llm(prompt, system_prompt, temperature=0.0, max_tokens=2048)
+    # Une journée par appel : avec tout d'un coup, le modèle prête à une ville la pluie d'une autre
+    parts = context.split("\n\n")
+    bulletin = []
+    for index, part in enumerate(parts):
+        place = ("Commence le bulletin." if index == 0 else
+                 "Le bulletin est déjà commencé : enchaîne, sans salutation.")
+        place += " Conclus le bulletin." if index == len(parts) - 1 else " Ne conclus pas, la suite arrive."
+        prompt = f"DONNÉES MÉTÉO :\n{part}\n\n{place}\nRédige cette partie du bulletin radio :"
+        bulletin.append(call_llm(prompt, system_prompt, temperature=0.0, max_tokens=1024,
+                                 keep_alive=KEEP_ALIVE if index == len(parts) - 1 else "5m"))
+    return " ".join(bulletin)
 
 def extract_source_name(url: str) -> str:
     """Extrait un nom de média lisible depuis une URL de flux RSS."""
