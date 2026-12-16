@@ -51,8 +51,9 @@ MAX_RETRIES = 3
 VOICE = "en-US-BrianMultilingualNeural"
 # Débit de la voix par rapport à sa vitesse naturelle (« +5% » = 5 % plus vite, « -5% » = plus lent)
 VOICE_RATE = "+10%"
-# edge-tts coupe les textes de plus de 4096 octets, même en pleine phrase : on découpe avant lui
-TTS_MAX_BYTES = 3500
+# Des textes courts, pour que la synthèse se répartisse entre les requêtes
+# (et bien sous les 4096 octets au-delà desquels edge-tts coupe en pleine phrase)
+TTS_MAX_BYTES = 900
 # Requêtes simultanées au service de voix, et essais par texte
 TTS_PARALLEL = 6
 TTS_ATTEMPTS = 3
@@ -505,71 +506,64 @@ def anounce_weather_week(weather: WeatherResult):
 def format_day(day: dict) -> str:
     return format_date(datetime.strptime(day["date"], "%Y-%m-%d"), format='EEEE d MMMM', locale='fr_FR').capitalize()
 
-def temperature_ranges(values: list[dict]) -> str:
-    def span(key):
-        low, high = min(v[key] for v in values), max(v[key] for v in values)
-        return f"{low}°C" if low == high else f"{low} à {high}°C"
-    return f"minimales {span('t_min')}, maximales {span('t_max')}"
+def say_number(value: float) -> str:
+    text = f"{abs(value):g}".replace(".", ",")
+    return f"moins {text}" if value < 0 else text
 
-def format_regions(day: dict) -> str:
-    """Les villes qui partagent le même ciel sont réunies ici : le modèle les confond sinon."""
-    groups: dict[str, list[str]] = {}
-    for region, v in day["regions"].items():
-        details = f"{v['t_min']} à {v['t_max']}°C"
-        if v["pluie"] >= 1:
-            details += f", {v['pluie']} mm de pluie"
-        if v["vent"] >= WIND_THRESHOLD_KMH:
-            details += f", vent fort jusqu'à {v['vent']} km/h"
-        groups.setdefault(weather_code_to_text(v["weathercode"]), []).append(f"{v['ville']} ({region}) : {details}")
+def say_range(low: float, high: float) -> str:
+    return f"{say_number(low)} degrés" if low == high else f"de {say_number(low)} à {say_number(high)} degrés"
 
-    return "\n".join(f"- {sky} :\n" + "\n".join(f"  - {city}" for city in cities) for sky, cities in groups.items())
+def say_sky(code: int) -> str:
+    sky = weather_code_to_text(code)
+    if sky in ("dégagé", "quasi dégagé", "partiellement nuageux", "couvert"):
+        sky = f"ciel {sky}"
+    return sky
 
-def format_trend(day: dict) -> str:
-    """Résumé d'un jour à l'échelle du pays : calculé ici plutôt que laissé au modèle."""
+def say_city(v: dict) -> str:
+    text = f"à {v['ville']}, {say_range(v['t_min'], v['t_max'])}"
+    if v["pluie"] >= 1:
+        unit = "millimètres" if v["pluie"] >= 2 else "millimètre"
+        text += f" avec {say_number(v['pluie'])} {unit} de pluie"
+    if v["vent"] >= WIND_THRESHOLD_KMH:
+        text += f" et un vent jusqu'à {v['vent']} kilomètres heure"
+    return text
+
+def say_day(day: dict) -> str:
+    """Une phrase par type de ciel, avec ses villes."""
+    groups: dict[str, list[dict]] = {}
+    for v in day["regions"].values():
+        groups.setdefault(say_sky(v["weathercode"]), []).append(v)
+
+    sentences = []
+    for sky, cities in groups.items():
+        sentences.append(f"{sky[0].upper()}{sky[1:]} {' ; '.join(map(say_city, cities))}.")
+    return " ".join(sentences)
+
+def say_trend(day: dict) -> str:
+    """Résumé d'un jour à l'échelle du pays."""
     values = list(day["regions"].values())
-    skies = Counter(weather_code_to_text(v["weathercode"]) for v in values)
+    skies = Counter(say_sky(v["weathercode"]) for v in values)
+    lows, highs = [v["t_min"] for v in values], [v["t_max"] for v in values]
     wind = max(v["vent"] for v in values)
     return (
-        f"- {format_day(day)} : surtout {' et '.join(s for s, _ in skies.most_common(2))}, "
-        f"{temperature_ranges(values)}"
-        + (f", vent fort jusqu'à {wind} km/h" if wind >= WIND_THRESHOLD_KMH else "")
+        f"{format_day(day)} : surtout {' et '.join(s for s, _ in skies.most_common(2))}. "
+        f"Minimales {say_range(min(lows), max(lows))}, maximales {say_range(min(highs), max(highs))}."
+        + (f" Vent jusqu'à {wind} kilomètres heure." if wind >= WIND_THRESHOLD_KMH else "")
     )
 
-def weather_context(days: list[dict], hour_of_day: int) -> str:
-    """Aujourd'hui et demain par région, puis la tendance des jours suivants."""
+def national_bulletin(days: list[dict], hour_of_day: int) -> list[str]:
+    """Aujourd'hui et demain ville par ville, puis la tendance : un bloc par partie.
+    Écrit sans le modèle, qui mélangeait les villes et tournait des phrases lourdes."""
     today, tomorrow, *later = days
-    sections = []
+    blocks = []
     # Le soir, la journée est finie : on commence à demain
     if hour_of_day < 18:
-        sections.append(f"AUJOURD'HUI, {format_day(today)} :\n{format_regions(today)}")
-    sections.append(f"DEMAIN, {format_day(tomorrow)} :\n{format_regions(tomorrow)}")
+        blocks.append(f"Aujourd'hui, {format_day(today).lower()}. {say_day(today)}")
+    blocks.append(f"Demain, {format_day(tomorrow).lower()}. {say_day(tomorrow)}")
     if later:
-        sections.append("TENDANCE DES JOURS SUIVANTS :\n" + "\n".join(map(format_trend, later)))
-    return "\n\n".join(sections)
-
-def announce_weather_national(context: str) -> str:
-    system_prompt = (
-        f"Tu es un présentateur météo radio. Nous sommes le {date}, il est {hour}.\n"
-        "Fais un bulletin complet et fluide, qui suit l'ordre des sections fournies.\n"
-        "Pour chaque journée détaillée, présente chaque type de temps, puis cite chacune de ses villes avec ses températures.\n"
-        "Varie les tournures pour que la liste des villes reste agréable à écouter.\n"
-        "Écris les nombres en chiffres. Ne parle de pluie ou de vent pour une ville que si sa ligne en donne.\n"
-        "N'invente rien et base toi uniquement sur ce qui t'es donné en prompt.\n"
-        "Ne mentionne ni site web, ni application, ni réseaux sociaux.\n"
-        "N'ajoute aucune appréciation ni aucune évolution dans la journée qui ne figure pas dans les données.\n"
-        "Aucun markdown, aucun emoji : réponds uniquement avec le texte qui sera lu."
-    )
-    # Une journée par appel : avec tout d'un coup, le modèle prête à une ville la pluie d'une autre
-    parts = context.split("\n\n")
-    bulletin = []
-    for index, part in enumerate(parts):
-        place = ("Commence le bulletin." if index == 0 else
-                 "Le bulletin est déjà commencé : enchaîne, sans salutation.")
-        place += " Conclus le bulletin." if index == len(parts) - 1 else " Ne conclus pas, la suite arrive."
-        prompt = f"DONNÉES MÉTÉO :\n{part}\n\n{place}\nRédige cette partie du bulletin radio :"
-        bulletin.append(call_llm(prompt, system_prompt, temperature=0.0, max_tokens=1024,
-                                 keep_alive=KEEP_ALIVE if index == len(parts) - 1 else "5m"))
-    return " ".join(bulletin)
+        blocks.append("Les jours suivants. " + " ".join(map(say_trend, later)))
+    blocks[0] = f"Voici la météo. {blocks[0]}"
+    return blocks
 
 def extract_source_name(url: str) -> str:
     """Extrait un nom de média lisible depuis une URL de flux RSS."""
@@ -782,7 +776,7 @@ def run(command: str, args: list[str]) -> None:
 
         case "meteo":
             days = OpenMeteoClient().get_national_weekly_forecast()
-            produce_audio(announce_weather_national(weather_context(days, datetime.now().hour)), "weather")
+            produce_audio(national_bulletin(days, datetime.now().hour), "weather")
 
         case "meteo_ville":
             weather = OpenMeteoClient().get_weather_by_city(args[0])
