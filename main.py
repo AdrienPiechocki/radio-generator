@@ -53,6 +53,9 @@ VOICE = "en-US-BrianMultilingualNeural"
 VOICE_RATE = "+10%"
 # edge-tts coupe les textes de plus de 4096 octets, même en pleine phrase : on découpe avant lui
 TTS_MAX_BYTES = 3500
+# Requêtes simultanées au service de voix, et essais par texte
+TTS_PARALLEL = 6
+TTS_ATTEMPTS = 3
 # L'audio d'edge-tts est un MP3 à débit constant : sa durée se déduit de sa taille
 TTS_BYTES_PER_SECOND = 48_000 // 8
 # Silence ajouté entre deux sujets du flash, en secondes
@@ -157,7 +160,9 @@ def normalize_title(title: str) -> str:
 
 def is_similar(a: str, b: str) -> bool:
     """Calcule le ratio de similarité entre deux chaînes."""
-    return SequenceMatcher(None, a.lower(), b.lower()).ratio() > SIMILARITY_THRESHOLD
+    matcher = SequenceMatcher(None, a.lower(), b.lower())
+    # quick_ratio majore ratio et coûte bien moins : il écarte la plupart des paires
+    return matcher.quick_ratio() > SIMILARITY_THRESHOLD and matcher.ratio() > SIMILARITY_THRESHOLD
 
 def subject_vectors(articles: list[dict]) -> list[dict[str, float]]:
     """Un vecteur TF-IDF par dépêche : les mots rares parmi les dépêches du jour pèsent le plus."""
@@ -650,29 +655,54 @@ def split_for_tts(text: str) -> list[str]:
             chunks[-1] = joined
     return chunks
 
+async def synthesize_all(texts: list[str], voice: str, rate: str) -> list[list[dict]]:
+    """Les fragments edge-tts de chaque texte, dans l'ordre des textes.
+    Le service fournit l'audio à peine plus vite que la lecture : on lui envoie plusieurs textes à la fois."""
+    slots = asyncio.Semaphore(TTS_PARALLEL)
+
+    async def one(text):
+        async with slots:
+            for attempt in range(1, TTS_ATTEMPTS + 1):
+                try:
+                    return [chunk async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream()]
+                except Exception as e:
+                    if attempt == TTS_ATTEMPTS:
+                        raise
+                    log.warning(f"Synthèse vocale à refaire ({attempt}/{TTS_ATTEMPTS}) : {e}")
+                    await asyncio.sleep(2 * attempt)
+
+    return await asyncio.gather(*map(one, texts))
+
+
 async def generate_audio_and_subs(blocks, voice, audio_path, srt_path):
     submaker = edge_tts.SubMaker()
     written = 0
     pause = SILENT_FRAME * round(TOPIC_PAUSE_SECONDS * TTS_BYTES_PER_SECOND / len(SILENT_FRAME))
 
-    with open(audio_path, "wb") as f:
-        for index, text in enumerate(blocks):
-            if index:
-                written += f.write(pause)
-            # Sans trait d'union, la voix dit « cybratak » pour « cyberattaque »
-            text = re.sub(r"(?i)\b(cyber)(?=\w)", r"\1-", text)
-            # Et « Grand et » pour « Grand Est », pris pour le verbe
-            text = re.sub(r"\bGrand([ -])Est\b", r"Grand\1Este", text)
+    pieces = []  # (bloc, texte à dire)
+    for index, text in enumerate(blocks):
+        # Sans trait d'union, la voix dit « cybratak » pour « cyberattaque »
+        text = re.sub(r"(?i)\b(cyber)(?=\w)", r"\1-", text)
+        # Et « Grand et » pour « Grand Est », pris pour le verbe
+        text = re.sub(r"\bGrand([ -])Est\b", r"Grand\1Este", text)
+        pieces += [(index, piece) for piece in split_for_tts(text)]
 
-            for chunk_text in split_for_tts(text):
-                # Les sous-titres de ce bloc commencent là où finit l'audio déjà écrit (unité : 100 ns)
-                start = written * 10_000_000 // TTS_BYTES_PER_SECOND
-                async for chunk in edge_tts.Communicate(chunk_text, voice, rate=VOICE_RATE).stream():
-                    if chunk["type"] == "audio":
-                        written += f.write(chunk["data"])
-                    # MODIFICATION ICI : On accepte les phrases si les mots sont absents
-                    elif chunk["type"] in ["WordBoundary", "SentenceBoundary"]:
-                        submaker.feed({**chunk, "offset": chunk["offset"] + start})
+    spoken = await synthesize_all([piece for _, piece in pieces], voice, VOICE_RATE)
+
+    previous = 0
+    with open(audio_path, "wb") as f:
+        for (index, _), chunks in zip(pieces, spoken):
+            if index != previous:
+                written += f.write(pause)
+                previous = index
+            # Les sous-titres de ce texte commencent là où finit l'audio déjà écrit (unité : 100 ns)
+            start = written * 10_000_000 // TTS_BYTES_PER_SECOND
+            for chunk in chunks:
+                if chunk["type"] == "audio":
+                    written += f.write(chunk["data"])
+                # MODIFICATION ICI : On accepte les phrases si les mots sont absents
+                elif chunk["type"] in ["WordBoundary", "SentenceBoundary"]:
+                    submaker.feed({**chunk, "offset": chunk["offset"] + start})
 
     # On vérifie si on a récupéré quelque chose
     # Les sous-titres retrouvent l'orthographe d'origine
