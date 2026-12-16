@@ -14,7 +14,6 @@ import feedparser
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from collections import Counter
-from urllib.parse import urlparse
 from xml.sax.saxutils import escape
 import voix_perso
 from babel.dates import format_date
@@ -69,27 +68,27 @@ WIND_THRESHOLD_KMH = 50
 # Nombre de jours de titres conservés
 HISTORY_DAYS = 3
 # Formats qui ne sont pas des dépêches : lus tels quels, ils trompent le modèle
-SKIPPED_PREFIXES = ("podcast", "vrai ou faux", "infographie", "quiz", "les informés")
+SKIPPED_PREFIXES = ("podcast", "vrai ou faux", "infographie", "quiz", "les informés",
+                    "météo france 2", "météo france 3")
 # Contenus commerciaux (partenariats, bons plans, codes promo) : jamais lus à l'antenne
 AD_PATTERN = re.compile(
     r"contenu (?:sponsoris|partenaire|commercial)|partenariat commercial|publi-?reportage|article sponsoris|"
     r"\bsponsoris|\bbons? plans?\b|code promo|codes promo|\bsoldes?\b|\bpromo(?:tion)?s?\b|"
     r"meilleures? offres?|comparateur|\bpub\b|\bpublicit|affili|/sponsor|/partenaire|/bons?-plans?|/shopping",
     re.IGNORECASE)
-# Phrase dite en entrant dans une rubrique, reconnue à un morceau de l'URL du flux
-TRANSITIONS = {
-    "monde": "À l'international.",
-    "europe": "En Europe.",
-    "france.rss": "En France.",
-    "/france/": "En France.",
-    "politique": "Côté politique.",
-    "economie": "Passons à l'économie.",
-    "societe": "Côté société.",
-    "culture": "La culture.",
-    "sports": "Les sports.",
-    "sciences": "Du côté des sciences.",
-    "sante": "La santé.",
-    "environnement": "L'environnement.",
+# Rubriques, dans l'ordre du flash : phrase dite en y entrant, et ce qu'elle couvre (pour le classement)
+CATEGORIES = {
+    "INTERNATIONAL": ("À l'international.", "actualité et diplomatie hors d'Europe, guerres et conflits, Ukraine comprise"),
+    "EUROPE": ("En Europe.", "Union européenne et pays d'Europe, hors France"),
+    "POLITIQUE": ("Côté politique.", "gouvernement, Parlement, partis, élections en France"),
+    "ECONOMIE": ("Passons à l'économie.", "entreprises, emploi, prix, impôts, budget des ménages"),
+    "SOCIETE": ("Côté société.", "justice, faits divers, éducation, logement, vie quotidienne en France"),
+    "SANTE": ("La santé.", "médecine, maladies, hôpital"),
+    "ENVIRONNEMENT": ("L'environnement.", "climat, pollution, nature, animaux, énergie"),
+    "SCIENCES": ("Du côté des sciences.", "recherche, découvertes, espace"),
+    "NUMERIQUE": ("Côté numérique.", "informatique, logiciels, internet, appareils électroniques, cybersécurité"),
+    "CULTURE": ("La culture.", "cinéma, musique, livres, spectacles, jeux vidéo"),
+    "SPORTS": ("Les sports.", "compétitions et sportifs"),
 }
 SIMILARITY_THRESHOLD = 0.6
 # Au-delà, deux dépêches d'un même flash parlent du même sujet (vocabulaire du titre et du résumé)
@@ -326,7 +325,7 @@ class GenerationError(Exception):
     """La génération a échoué : aucun fichier ne doit être produit."""
 
 def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_tokens: int = 1024,
-             keep_alive: str = KEEP_ALIVE) -> str:
+             keep_alive: str = KEEP_ALIVE, repeat_penalty: float = 1.2) -> str:
     """Call Ollama with retry logic. Raises GenerationError if every attempt fails."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -337,7 +336,7 @@ def call_llm(prompt: str, system_prompt: str, temperature: float = 1.0, max_toke
                 options={
                     "temperature": temperature,
                     "top_p": 0.95,
-                    "repeat_penalty": 1.2,
+                    "repeat_penalty": repeat_penalty,
                     "num_predict": max_tokens,
                     "num_ctx": NUM_CTX,
                 },
@@ -636,6 +635,21 @@ def extract_source_name(url: str) -> str:
 
     return "source inconnue"
 
+def categorize(article: dict) -> str:
+    """La rubrique d'une dépêche d'après son sujet : le flux ne suffit pas, les généralistes mêlent tout."""
+    system_prompt = (
+        "Tu classes une dépêche dans une seule rubrique, d'après son sujet principal.\n"
+        + "\n".join(f"{key} : {covers}" for key, (_, covers) in CATEGORIES.items())
+        + "\nRéponds par le seul nom de la rubrique."
+    )
+    answer = call_llm(f"Titre : {article['title']}\nDétails : {article['summary'][:400]}", system_prompt,
+                      temperature=0.0, max_tokens=12, keep_alive="5m", repeat_penalty=1.0)
+    plain = answer.upper().replace("É", "E")
+    found = next((key for key in CATEGORIES if key in plain), None)
+    if not found:
+        log.warning(f"Rubrique non reconnue « {answer} » : {article['title']}")
+    return found or "SOCIETE"
+
 def anounce_news(rss_url: str, target_news_number: int) -> tuple[list[str], list[str]]:
     """Retourne le texte du flash, un bloc par sujet, et les titres traités."""
     system_prompt = (
@@ -654,22 +668,20 @@ def anounce_news(rss_url: str, target_news_number: int) -> tuple[list[str], list
     if not selected_articles:
         raise GenerationError("Aucune nouvelle information après filtrage")
 
-    def transition_of(art):
-        # Le chemin seul : sinon tout lemonde.fr passerait pour de l'international
-        path = urlparse(art["source"]).path
-        return next((t for key, t in TRANSITIONS.items() if key in path), None)
-
-    # Les flux généralistes d'abord, comme titres du jour, puis les rubriques dans l'ordre de la configuration
-    selected_articles.sort(key=lambda a: (transition_of(a) is not None, urls.index(a["source"])))
+    for art in selected_articles:
+        art["category"] = categorize(art)
+        log.info(f"Rubrique {art['category']} : {art['title']}")
+    # Les rubriques dans l'ordre du flash ; à l'intérieur, l'ordre de la sélection est gardé
+    order = list(CATEGORIES)
+    selected_articles.sort(key=lambda a: order.index(a["category"]))
     sources_str = ", ".join(sorted({a["source_name"] for a in selected_articles}))
 
     content = [f"Voici le flash info du {date}."]
-    last_transition = None
+    last_category = None
     # Une dépêche par appel : le modèle ne peut ni en oublier, ni les mélanger
     for index, art in enumerate(selected_articles, start=1):
-        transition = transition_of(art)
-        announced = transition if transition != last_transition else None
-        last_transition = transition
+        announced = CATEGORIES[art["category"]][0] if art["category"] != last_category else None
+        last_category = art["category"]
         passage = call_llm(
             f"Titre : {art['title']}\nDétails : {art['summary']}",
             system_prompt, temperature=0.0, max_tokens=512,
